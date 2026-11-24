@@ -1,0 +1,19 @@
+[Unit]
+Description=AdaptiveDeploy Engine
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=adaptive-engine
+Group=adaptive-api
+WorkingDirectory=/opt/adaptive-engine
+RuntimeDirectory=adaptive-engine
+RuntimeDirectoryMode=0750
+UMask=0027
+ExecStart=/opt/adaptive-engine/.venv/bin/uvicorn main:app --uds /run/adaptive-engine/engine.sock --no-access-log --workers 1
+Restart=on-failure
+RestartSec=3
+# Deliberately no NoNewPrivileges: exact sudo rules are required for systemctl.
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
