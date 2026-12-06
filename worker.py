@@ -36,7 +36,7 @@ def build(slot, cfg, root):
     if slot=='minecraft':
         if req.minecraft_version is None:
             # Backward compatibility for already-deployed local artifacts.
-            artifact=Path('/opt/adaptive-engine/artifacts/server.jar'); sha=cfg[slot]['sha256']
+            artifact=Path('/opt/adaptive-deploy-engine/artifacts/server.jar'); sha=cfg[slot]['sha256']
             if len(sha)!=64 or digest(artifact)!=sha: raise ValueError('Artifact mismatch')
             release=releases/sha; ready=(release/'server.jar').is_file() and digest(release/'server.jar')==sha
             if not ready:

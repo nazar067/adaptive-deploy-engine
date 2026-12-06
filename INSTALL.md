@@ -24,9 +24,9 @@ apt install python3 python3-venv git sudo postgresql nginx certbot python3-certb
 
 ```bash
 cd /home/nazar067/adaptive-deploy/adaptive-engine
-install -d -m 0755 /opt/adaptive-engine
-python3 -m venv /opt/adaptive-engine/.venv
-/opt/adaptive-engine/.venv/bin/python -m pip install -r requirements.txt
+install -d -m 0755 /opt/adaptive-deploy-engine
+python3 -m venv /opt/adaptive-deploy-engine/.venv
+/opt/adaptive-deploy-engine/.venv/bin/python -m pip install -r requirements.txt
 bash ops/install.sh
 systemctl status adaptive-engine --no-pager
 ```
@@ -41,7 +41,7 @@ systemctl status adaptive-engine --no-pager
 
 Замініть тільки секцію `telegram` у наявному JSON. Використовуйте точне HTTPS-посилання до власного/довіреного публічного GitHub-репозиторію. Приватні Git-репозиторії, PAT і SSH-ключі поки не підтримуються. Дозволені змінні задаються root; їхні значення вводяться у вебпанелі. Не дозволяйте змінні, що змінюють завантаження коду або системне оточення. `systemctl restart adaptive-engine` після зміни конфігурації. Не редагуйте root-конфіг під час активних завдань.
 
-Website: заповніть `website.repos`, `enabled`, вільний порт (типово 18771) і `health_path` (типово `/`). Проєкт має мати `package.json`, `package-lock.json`, `npm start`, за потреби `npm run build`, та слухати `127.0.0.1` і PORT з environment. Для build-time environment підтримки немає. Для Minecraft встановіть Java, завантажте офіційний сумісний server.jar, перевірте його SHA-256 за довіреним джерелом/затвердженим артефактом і помістіть root-owned файл у `/opt/adaptive-engine/artifacts/server.jar`, вкажіть digest у `minecraft.sha256`, `enabled: true`, вільний порт. Перший запуск генерує `server.properties` з localhost-прив'язкою. Для зовнішніх гравців адміністратор окремо змінює server-ip і налаштовує мережевий firewall. Не відкривайте порти через вебпанель. Прийняття EULA обов'язкове в UI.
+Website: заповніть `website.repos`, `enabled`, вільний порт (типово 18771) і `health_path` (типово `/`). Проєкт має мати `package.json`, `package-lock.json`, `npm start`, за потреби `npm run build`, та слухати `127.0.0.1` і PORT з environment. Для build-time environment підтримки немає. Для Minecraft встановіть Java, завантажте офіційний сумісний server.jar, перевірте його SHA-256 за довіреним джерелом/затвердженим артефактом і помістіть root-owned файл у `/opt/adaptive-deploy-engine/artifacts/server.jar`, вкажіть digest у `minecraft.sha256`, `enabled: true`, вільний порт. Перший запуск генерує `server.properties` з localhost-прив'язкою. Для зовнішніх гравців адміністратор окремо змінює server-ip і налаштовує мережевий firewall. Не відкривайте порти через вебпанель. Прийняття EULA обов'язкове в UI.
 
 ## 3. Web client
 

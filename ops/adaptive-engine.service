@@ -5,11 +5,11 @@ Wants=network-online.target
 [Service]
 User=adaptive-engine
 Group=adaptive-api
-WorkingDirectory=/opt/adaptive-engine
+WorkingDirectory=/opt/adaptive-deploy-engine
 RuntimeDirectory=adaptive-engine
 RuntimeDirectoryMode=0750
 UMask=0027
-ExecStart=/opt/adaptive-engine/.venv/bin/uvicorn main:app --uds /run/adaptive-engine/engine.sock --no-access-log --workers 1
+ExecStart=/opt/adaptive-deploy-engine/.venv/bin/uvicorn main:app --uds /run/adaptive-engine/engine.sock --no-access-log --workers 1
 Restart=on-failure
 RestartSec=3
 # Deliberately no NoNewPrivileges: exact sudo rules are required for systemctl.
