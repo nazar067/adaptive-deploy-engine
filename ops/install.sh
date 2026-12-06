@@ -8,7 +8,7 @@ getent group adaptive-api >/dev/null || groupadd --system adaptive-api
 id adaptive-engine >/dev/null 2>&1 || useradd --system --gid adaptive-api --no-create-home --shell /usr/sbin/nologin adaptive-engine
 install -d -m 0755 /opt/adaptive-engine /opt/adaptive-engine/artifacts /etc/adaptive-engine /var/lib/adaptive-workloads /var/lib/adaptive-engine /var/lib/adaptive-engine/control
 install -d -o adaptive-engine -g adaptive-api -m 0700 /var/lib/adaptive-engine/jobs
-install -m 0644 main.py model.py planner.py worker.py /opt/adaptive-engine/
+install -m 0644 main.py model.py planner.py worker.py minecraft.py /opt/adaptive-engine/
 [[ -f /etc/adaptive-engine/config.json ]] || install -m 0644 config.example.json /etc/adaptive-engine/config.json
 rules=$(mktemp); trap 'rm -f "$rules"' EXIT
 for slot in telegram website minecraft; do

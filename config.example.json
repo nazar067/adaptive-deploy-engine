@@ -1,5 +1,32 @@
 {
-  "telegram": {"enabled": false, "repos": ["https://github.com/OWNER/BOT.git"], "env_keys": ["BOT_TOKEN", "DATABASE_URL"]},
-  "website": {"enabled": false, "repos": ["https://github.com/OWNER/WEBSITE.git"], "env_keys": [], "port": 18771, "health_path": "/"},
-  "minecraft": {"enabled": false, "sha256": "REPLACE_WITH_VERIFIED_SHA256", "port": 25565}
+  "telegram": {
+    "enabled": false,
+    "repos": [
+      "https://github.com/OWNER/BOT.git"
+    ],
+    "env_keys": [
+      "BOT_TOKEN",
+      "DATABASE_URL"
+    ]
+  },
+  "website": {
+    "enabled": false,
+    "repos": [
+      "https://github.com/OWNER/WEBSITE.git"
+    ],
+    "env_keys": [],
+    "port": 18771,
+    "health_path": "/"
+  },
+  "minecraft": {
+    "enabled": false,
+    "sha256": "REPLACE_WITH_VERIFIED_SHA256",
+    "port": 25565,
+    "port_min": 25565,
+    "port_max": 25575,
+    "bind_address": "127.0.0.1",
+    "java_paths": {
+      "21": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java"
+    }
+  }
 }

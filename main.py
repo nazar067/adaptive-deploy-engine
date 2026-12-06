@@ -5,6 +5,18 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from model import CONFIG, CONTROL, WORK, JOBS, SLOTS, HEX, Deploy, authorize
 from planner import activation_plan
+import minecraft as mc
+
+def current_mc_request():
+    p=CONTROL/'minecraft'/'active.json'
+    return Deploy.model_validate(json.loads(p.read_text())['request']) if p.exists() else None
+
+def check_mc_port(req,cfg):
+    port=mc.selected_port(req,cfg['minecraft'])
+    current=current_mc_request()
+    if current and active('minecraft') and mc.selected_port(current,cfg['minecraft'])==port:
+        return
+    if not mc.port_free(port): raise ValueError('Minecraft port is occupied')
 
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 executor=concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -40,7 +52,9 @@ def healthy(slot,cfg,stabilize=False):
                 try: conn.request('GET',cfg[slot]['health_path']); good=200<=conn.getresponse().status<400
                 finally: conn.close()
             if good and slot=='minecraft':
-                with socket.create_connection(('127.0.0.1',cfg[slot]['port']),timeout=2): pass
+                current=current_mc_request()
+                if current is None: return False
+                with socket.create_connection(('127.0.0.1',mc.selected_port(current,cfg[slot])),timeout=2): pass
             if good:
                 if not stabilize: return True
                 if stable is None: stable=time.monotonic()
@@ -72,6 +86,7 @@ def execute(jid,slot,action,req):
         update(jid,status='running'); cfg=config()
         if action=='deploy':
             authorize(req,cfg)
+            if slot=='minecraft': check_mc_port(req,cfg)
             previous=json.loads(current.read_text()) if current.exists() else None
             atomic(request,req.model_dump()); event(jid,'Inspect server and resolve target','executed')
             ctl('start',slot,True); result=read_result(slot)
@@ -88,6 +103,7 @@ def execute(jid,slot,action,req):
             action_needed=activation_plan(config_matches=matches,active=is_active,healthy=healthy(slot,cfg) if is_active and matches else False)
             event(jid,'systemd configuration', 'skipped' if matches else 'executed')
             if action_needed!='skip':
+                if slot=='minecraft': check_mc_port(req,cfg)
                 touched=True; atomic(current,target); ctl(action_needed,slot)
                 event(jid,'Activate service','executed')
                 if not healthy(slot,cfg,True): raise RuntimeError('Health check failed')
@@ -96,6 +112,7 @@ def execute(jid,slot,action,req):
         else:
             if action=='start' and not current.exists(): raise ValueError('Deploy first')
             if action=='start' and not cfg[slot].get('enabled'): raise ValueError('Slot disabled')
+            if slot=='minecraft' and action=='start': check_mc_port(current_mc_request(),cfg)
             ctl(action,slot); event(jid,action,'executed')
             if action=='start' and not healthy(slot,cfg,True):
                 ctl('stop',slot); raise RuntimeError('Health check failed')
@@ -146,8 +163,23 @@ def services():
     for slot in SLOTS:
         c=cfg[slot]; p=CONTROL/slot/'active.json'; release=None
         if p.exists(): release=json.loads(p.read_text()).get('release')
-        result.append({'slot':slot,'enabled':c['enabled'],'repos':c.get('repos',[]),'env_keys':c.get('env_keys',[]),'port':c.get('port'),'release':release,'active':active(slot)})
+        port=c.get('port'); version=None
+        if slot=='minecraft' and p.exists():
+            req=current_mc_request(); port=mc.selected_port(req,c); version=req.minecraft_version
+        result.append({'slot':slot,'enabled':c['enabled'],'repos':c.get('repos',[]),'env_keys':c.get('env_keys',[]),'port':port,'minecraft_version':version,'release':release,'active':active(slot)})
     return result
+
+@app.get('/minecraft/options')
+def minecraft_options():
+    cfg=config()['minecraft']
+    if not cfg.get('enabled'): raise HTTPException(403,'Minecraft disabled')
+    current=current_mc_request()
+    current_port=mc.selected_port(current,cfg) if current else None
+    running=active('minecraft')
+    try:
+        return {'versions':[v['id'] for v in mc.versions()], 'ports':[p for p in mc.port_range(cfg) if (running and p==current_port) or mc.port_free(p)]}
+    except (OSError,ValueError,KeyError):
+        raise HTTPException(503,'Minecraft metadata unavailable or configuration invalid')
 
 @app.get('/jobs')
 def list_jobs():
@@ -155,7 +187,11 @@ def list_jobs():
 
 @app.post('/deploy',status_code=202)
 def deploy(req:Deploy):
-    try: authorize(req,config())
+    try:
+        cfg=config(); authorize(req,cfg)
+        if req.slot=='minecraft':
+            if req.minecraft_version is None: raise ValueError('Select a Minecraft version')
+            check_mc_port(req,cfg)
     except ValueError as e: raise HTTPException(400,str(e))
     return enqueue(req.slot,'deploy',req)
 

@@ -3,6 +3,7 @@ import hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from model import CONFIG, CONTROL, WORK, SLOTS, HEX, Deploy, authorize
 from planner import release_plan
+import minecraft as mc
 
 os.umask(0o027)
 
@@ -33,17 +34,32 @@ def build(slot, cfg, root):
     def step(name, status): steps.append({'name':name,'status':status})
     env=base_env(root); releases=root/'releases'; releases.mkdir(exist_ok=True)
     if slot=='minecraft':
-        run(['/usr/bin/java','-version'],env=env); step('runtime: Java','verified')
-        artifact=Path('/opt/adaptive-engine/artifacts/server.jar'); sha=cfg[slot]['sha256']
-        if len(sha)!=64 or digest(artifact)!=sha: raise ValueError('Artifact mismatch')
-        release=releases/sha; ready=(release/'server.jar').is_file() and digest(release/'server.jar')==sha
-        if not ready:
-            release.mkdir(exist_ok=True); shutil.copyfile(artifact,release/'server.jar')
+        if req.minecraft_version is None:
+            # Backward compatibility for already-deployed local artifacts.
+            artifact=Path('/opt/adaptive-engine/artifacts/server.jar'); sha=cfg[slot]['sha256']
+            if len(sha)!=64 or digest(artifact)!=sha: raise ValueError('Artifact mismatch')
+            release=releases/sha; ready=(release/'server.jar').is_file() and digest(release/'server.jar')==sha
+            if not ready:
+                release.mkdir(exist_ok=True); shutil.copyfile(artifact,release/'server.jar')
+            run(['/usr/bin/java','-version'],env=env)
+        else:
+            artifact, major=mc.server_metadata(req.minecraft_version)
+            java=mc.java_path(cfg[slot],major)
+            mc.verify_java(java,major)
+            sha=hashlib.sha256(json.dumps({'version':req.minecraft_version,'sha1':artifact['sha1'],'java':major},sort_keys=True).encode()).hexdigest()
+            release=releases/sha
+            ready=mc.verified_jar(release/'server.jar',artifact) and (release/'minecraft.json').is_file()
+            if not ready:
+                if release.exists(): raise ValueError('Existing Minecraft release needs offline repair')
+                staging=Path(tempfile.mkdtemp(prefix='.stage-',dir=releases))
+                try:
+                    mc.download_jar(staging/'server.jar',artifact)
+                    write(staging/'minecraft.json',{'java_major':major,'version':req.minecraft_version,'sha256':digest(staging/'server.jar')})
+                    staging.rename(release)
+                finally:
+                    if staging.exists(): shutil.rmtree(staging)
+        step('runtime: Java','verified')
         step('verified Minecraft artifact','skipped' if ready else 'executed')
-        data=root/'data'; data.mkdir(exist_ok=True)
-        (data/'eula.txt').write_text('eula=true\n')
-        properties=data/'server.properties'
-        if not properties.exists(): properties.write_text(f"server-ip=127.0.0.1\nserver-port={int(cfg[slot]['port'])}\n")
         step('EULA','verified')
         return sha, steps
     py=slot=='telegram'
@@ -118,7 +134,15 @@ def launch(slot,cfg,root):
         env|={'PORT':str(cfg[slot]['port']),'HOST':'127.0.0.1','HOSTNAME':'127.0.0.1','NODE_ENV':'production'}
         args=['/usr/bin/npm','start']; cwd=release
     else:
-        args=['/usr/bin/java','-Xms512M','-Xmx1024M','-jar',str(release/'server.jar'),'nogui']; cwd=root/'data'
+        cwd=root/'data'; cwd.mkdir(exist_ok=True)
+        java='/usr/bin/java'
+        if req.minecraft_version is not None:
+            meta=json.loads((release/'minecraft.json').read_text())
+            if meta['version']!=req.minecraft_version or digest(release/'server.jar')!=meta['sha256']: raise ValueError('Artifact mismatch')
+            java=mc.java_path(cfg[slot],meta['java_major'])
+        (cwd/'eula.txt').write_text('eula=true\n')
+        mc.update_properties(cwd/'server.properties',mc.selected_port(req,cfg[slot]),cfg[slot].get('bind_address','127.0.0.1'))
+        args=[java,'-Xms512M','-Xmx1024M','-jar',str(release/'server.jar'),'nogui']
     os.chdir(cwd); os.execve(args[0],args,env)
 
 if __name__=='__main__':

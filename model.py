@@ -18,6 +18,8 @@ class Deploy(BaseModel):
     entry: str = Field(default='main.py', max_length=160)
     env: dict[str, str] = Field(default_factory=dict, max_length=40)
     accept_eula: bool = False
+    minecraft_version: str | None = Field(default=None, pattern=r"^[0-9][A-Za-z0-9._-]{0,39}$")
+    port: int | None = Field(default=None, ge=1024, le=65535)
     @field_validator('branch')
     @classmethod
     def valid_branch(cls, v):
@@ -42,8 +44,11 @@ def authorize(req, cfg):
     if not slot.get('enabled'): raise ValueError('Slot disabled by administrator')
     if req.slot == 'minecraft':
         if req.repo or req.env or not req.accept_eula: raise ValueError('Minecraft needs EULA acceptance, no repository or environment')
+        from minecraft import selected_port
+        selected_port(req, slot)
     elif req.repo not in slot['repos'] or not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?',req.repo):
         raise ValueError('Repository is not approved')
+    if req.slot != 'minecraft' and (req.minecraft_version is not None or req.port is not None): raise ValueError('Minecraft-only parameters')
     if not set(req.env).issubset(slot.get('env_keys',[])): raise ValueError('Environment key not approved')
     if any(k in {'PATH','HOME','PORT','HOST','NODE_OPTIONS','NODE_PATH','PYTHONPATH','PYTHONHOME','BASH_ENV','ENV','SHELLOPTS','GIT_CONFIG','GIT_DIR','GIT_WORK_TREE'} or k.startswith(('LD_','DYLD_','GIT_','PIP_','NPM_','JAVA_','PYTHON','SYSTEMD_')) for k in req.env):
         raise ValueError('Reserved environment key')
