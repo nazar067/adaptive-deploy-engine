@@ -18,6 +18,8 @@ from model import CONFIG, CONTROL, WORK
 import minecraft as mc
 import mc_catalog as catalog
 from mc_runtime import ensure_java
+import mc_console
+import mc_settings
 
 SLOTS = tuple(f'minecraft-{i:02d}' for i in range(1,11))
 router = APIRouter(prefix='/minecraft/instances')
@@ -43,6 +45,7 @@ class Spec(BaseModel):
     mods: list[Reference] = Field(default_factory=list,max_length=100)
     pack: Reference|None=None
     accept_eula: bool
+    white_list: bool|None=None  # Preserve older specs; new UI explicitly chooses.
     @model_validator(mode='after')
     def valid(self):
         if not self.accept_eula:raise ValueError('Accept Minecraft EULA')
@@ -90,7 +93,7 @@ def legacy_ports():
 
 def ports_available(c):return [p for p in mc.port_range(c) if p not in reserved_ports()|legacy_ports() and mc.port_free(p)]
 def unit(slot,kind):
-    if slot not in SLOTS or kind not in ('build','run','clean'):raise ValueError('Invalid Minecraft unit')
+    if slot not in SLOTS or kind not in ('build','run','clean','settings'):raise ValueError('Invalid Minecraft unit')
     return f'adaptive-mc-{kind}@{slot}.service'
 
 def state(slot,kind='run'):
@@ -100,7 +103,30 @@ def state(slot,kind='run'):
 def active(slot):return state(slot)=='active'
 def ctl(slot,kind,action):
     if action not in ('start','stop') or (kind!='run' and action!='start'):raise ValueError('Invalid Minecraft action')
-    subprocess.run(['/usr/bin/sudo','-n','/usr/bin/systemctl',action,unit(slot,kind)],check=True,timeout=1900 if kind=='build' else 120,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    subprocess.run(['/usr/bin/sudo','-n','/usr/bin/systemctl',action,unit(slot,kind)],check=True,timeout=1900 if kind=='build' else (12 if kind=='settings' else 120),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+def admin_helper(*args):
+    try:
+        out=subprocess.run(['/usr/bin/sudo','-n','/usr/local/sbin/adaptive-mc-admin',*map(str,args)],
+                           check=True,capture_output=True,timeout=45 if args[0]=='firewall' else 10)
+        return json.loads(out.stdout)
+    except subprocess.CalledProcessError as e:
+        # Root helper emits its own bounded error; keep it in the local journal.
+        detail=(e.stderr or b'').decode('utf-8','replace')[:300]
+        log.warning('Minecraft admin helper %s failed: %s',args[0],repr(detail))
+        raise ValueError('Minecraft admin helper failed; inspect adaptive-engine journal') from None
+    except (OSError,ValueError,subprocess.SubprocessError):
+        raise ValueError('Minecraft admin helper failed; inspect local UFW or systemd configuration') from None
+
+
+def sync_firewall(slot,r,action):
+    result=admin_helper('firewall',action,r['spec']['port'],r['id'])
+    if result not in ('added','existing','external','removed','absent','disabled'):
+        raise ValueError('Invalid firewall helper response')
+    update(slot,firewall=result)
+    step(slot,'Firewall TCP '+str(r['spec']['port'])+': '+result,
+         'executed' if result in ('added','removed') else 'skipped')
+
 
 def update(slot,**changes):
     with lock:
@@ -160,9 +186,11 @@ def run_job(slot,action):
     try:
         update(slot,status='running',error=None)
         if action=='delete':
-            ctl(slot,'run','stop');ctl(slot,'clean','start')
+            ctl(slot,'run','stop')
+            sync_firewall(slot,r,'remove')
+            ctl(slot,'clean','start')
             # Never recursively delete workload-owned paths as Engine/root.
-            for f in ('launch.json','plan.json'):(p/f).unlink(missing_ok=True)
+            for f in ('launch.json','plan.json','settings.json'):(p/f).unlink(missing_ok=True)
             shutil.rmtree(p/'payload',ignore_errors=True)
             with lock:
                 (p/'instance.json').unlink()
@@ -174,7 +202,8 @@ def run_job(slot,action):
         if spec.port in legacy_ports() or any(s!=slot and x['spec']['port']==spec.port for s,x in records()):raise ValueError('Port is reserved')
         if active(slot):
             if r.get('ready'):
-                check_ready(slot,spec.port);step(slot,'Minecraft already running','skipped');update(slot,status='succeeded');return
+                check_ready(slot,spec.port);step(slot,'Minecraft already running','skipped')
+                sync_firewall(slot,r,'add');update(slot,status='succeeded');return
             raise ValueError('Unexpected running Minecraft instance')
         if not mc.port_free(spec.port):raise ValueError('Port is occupied')
         if not r.get('ready'):
@@ -203,7 +232,9 @@ def run_job(slot,action):
             step(slot,'Download and installation','skipped')
         if not mc.port_free(spec.port):raise ValueError('Port became occupied')
         ctl(slot,'run','start')
-        try:check_ready(slot,spec.port)
+        try:
+            check_ready(slot,spec.port)
+            sync_firewall(slot,r,'add')
         except Exception:
             ctl(slot,'run','stop');raise
         step(slot,'Health check','verified');update(slot,status='succeeded')
@@ -218,8 +249,12 @@ def run_job(slot,action):
             if record(slot):update(slot,duration_seconds=round(time.monotonic()-started,2))
             working.discard(slot)
 
+def operation_busy(slot):
+    return slot in working or any(state(slot,k) in ('active','activating','deactivating') for k in ('build','clean','settings'))
+
+
 def queue(slot,action):
-    if slot in working or state(slot,'build') in ('active','activating','deactivating') or state(slot,'clean') in ('active','activating','deactivating'):
+    if operation_busy(slot):
         raise HTTPException(409,'Minecraft operation in progress')
     if executor is None:raise HTTPException(503,'Minecraft executor unavailable')
     working.add(slot);update(slot,status='queued',steps=[],error=None,action=action)
@@ -233,12 +268,15 @@ def install_routes(app,shared_executor):
     @app.on_event('startup')
     def recover():
         for s,r in records():
+            if 'created_at' not in r:
+                paths=[CONTROL/s/n for n in ('instance.json','launch.json','plan.json')]
+                update(s,created_at=int(min(p.stat().st_mtime for p in paths if p.exists())))
             if r['status'] in ('queued','running'):update(s,status='interrupted',error='Engine restarted; retry the operation')
 
 @router.get('')
 def list_instances():
     with lock:
-        return [dict(r,slot=s,active=active(s),mods_installed=installed_mods(s),busy=s in working or state(s,'build') in ('active','activating','deactivating') or state(s,'clean') in ('active','activating','deactivating')) for s,r in records()]
+        return [dict(r,slot=s,active=active(s),mods_installed=installed_mods(s),busy=operation_busy(s)) for s,r in records()]
 
 @router.get('/options')
 def options():
@@ -271,11 +309,77 @@ def create(spec:Spec):
     c=enabled()
     with lock:
         if spec.port not in ports_available(c):raise HTTPException(409,'Port unavailable or reserved')
-        slot=next((s for s in SLOTS if record(s) is None and (CONTROL/s).is_dir() and (WORK/s).is_dir() and state(s,'run') not in ('active','activating','deactivating') and state(s,'build') not in ('active','activating','deactivating') and state(s,'clean') not in ('active','activating','deactivating')),None)
+        slot=next((s for s in SLOTS if record(s) is None and (CONTROL/s).is_dir() and (WORK/s).is_dir() and state(s,'run') not in ('active','activating','deactivating') and state(s,'build') not in ('active','activating','deactivating') and state(s,'clean') not in ('active','activating','deactivating') and state(s,'settings') not in ('active','activating','deactivating')),None)
         if not slot:raise HTTPException(409,'Minecraft instance limit reached or slots not installed')
         ident=uuid.uuid4().hex
-        atomic(CONTROL/slot/'instance.json',{'id':ident,'spec':spec.model_dump(),'ready':False,'status':'queued','steps':[],'error':None})
+        atomic(CONTROL/slot/'instance.json',{'id':ident,'spec':spec.model_dump(),'ready':False,'created_at':int(time.time()),'status':'queued','steps':[],'error':None})
         queue(slot,'start');return {'id':ident}
+
+
+
+class ConsoleCommand(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    command:str=Field(min_length=1,max_length=1023)
+
+
+class SettingsChange(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    values:dict[str,str]=Field(min_length=1,max_length=80)
+
+
+def find_instance(ident):
+    pair=next(((s,r) for s,r in records() if r['id']==ident),None)
+    if not pair:raise HTTPException(404,'Unknown Minecraft instance')
+    return pair
+
+
+@router.get('/{ident}/logs')
+def console_logs(ident:str):
+    with lock:
+        slot,r=find_instance(ident)
+        try:
+            return {'lines':admin_helper('logs',slot,int(r.get('created_at',time.time())))}
+        except ValueError as e:raise HTTPException(503,str(e)) from None
+
+
+@router.post('/{ident}/command')
+def console_command(ident:str,request:ConsoleCommand):
+    with lock:
+        slot,r=find_instance(ident)
+        if not r.get('ready') or operation_busy(slot) or not active(slot):
+            raise HTTPException(409,'Minecraft must be running and idle')
+        try:mc_console.send(slot,request.command)
+        except ValueError as e:raise HTTPException(400,str(e)) from None
+        except OSError:raise HTTPException(409,'Console not available; restart Minecraft once after upgrade') from None
+        return {'ok':True}
+
+
+@router.get('/{ident}/settings')
+def get_settings(ident:str):
+    with lock:
+        slot,r=find_instance(ident)
+        if not r.get('ready'):raise HTTPException(409,'Deploy Minecraft first')
+        try:
+            return {'values':mc_settings.public_properties(WORK/slot), 'schema':mc_settings.schema(),
+                    'whitelist':mc_settings.whitelist(WORK/slot), 'active':active(slot)}
+        except (OSError,ValueError):raise HTTPException(409,'Server configuration unavailable') from None
+
+
+@router.post('/{ident}/settings')
+def save_settings(ident:str,request:SettingsChange):
+    with lock:
+        slot,r=find_instance(ident)
+        if not r.get('ready') or operation_busy(slot) or state(slot) not in ('inactive','failed'):
+            raise HTTPException(409,'Stop Minecraft before saving settings')
+        try:mc_settings.validate(request.values)
+        except ValueError as e:raise HTTPException(400,str(e)) from None
+        path=CONTROL/slot/'settings.json'
+        atomic(path,request.values,0o640)
+        try:ctl(slot,'settings','start')
+        except (OSError,subprocess.SubprocessError):raise HTTPException(500,'Settings save failed; inspect settings unit journal') from None
+        finally:path.unlink(missing_ok=True)
+        return {'ok':True}
+
 
 @router.post('/{ident}/{action}',status_code=202)
 def instance_action(ident:str,action:Literal['start','stop','delete'],confirm:Confirm|None=None):

@@ -60,13 +60,15 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(m.installed_mods(slot),[])
     def test_delete_job_releases_port(self):
         ident=self.create().json()['id'];slot=m.SLOTS[0]
-        with patch.object(m,'ctl') as ctl:m.run_job(slot,'delete')
+        with patch.object(m,'ctl') as ctl,patch.object(m,'admin_helper',return_value='removed') as firewall:m.run_job(slot,'delete')
+        firewall.assert_called_once_with('firewall','remove',25566,ident)
         self.assertEqual(m.reserved_ports(),set());self.assertIsNone(m.record(slot));self.assertEqual(ctl.call_count,2)
     def test_ready_start_skips_install_and_download(self):
         self.create();slot=m.SLOTS[0];m.update(slot,ready=True,java_major=21)
-        with patch.object(m,'ensure_java',return_value=('/usr/bin/java',False)),patch.object(m,'ctl'),patch.object(m,'check_ready'),patch.object(m.catalog,'prepare') as prepare:
+        with patch.object(m,'ensure_java',return_value=('/usr/bin/java',False)),patch.object(m,'ctl'),patch.object(m,'check_ready'),patch.object(m.catalog,'prepare') as prepare,patch.object(m,'admin_helper',return_value='added') as firewall:
             m.run_job(slot,'start')
         self.assertEqual(m.record(slot)['status'],'succeeded');prepare.assert_not_called()
+        firewall.assert_called_once_with('firewall','add',25566,m.record(slot)['id'])
         self.assertIn('skipped',[s['status'] for s in m.record(slot)['steps']])
 
 class ProviderTests(unittest.TestCase):

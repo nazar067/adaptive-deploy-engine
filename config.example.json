@@ -28,6 +28,7 @@
     "java_paths": {
       "21": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java"
     },
-    "auto_install_java": true
+    "auto_install_java": true,
+    "auto_firewall": true
   }
 }

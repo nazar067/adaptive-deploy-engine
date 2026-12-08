@@ -12,6 +12,8 @@ from model import CONFIG,CONTROL,WORK
 from mc_instances import SLOTS,Spec
 from mc_runtime import find_java
 import minecraft as mc
+import mc_console
+import mc_settings
 
 os.umask(0o027)
 
@@ -100,6 +102,9 @@ def build(slot,root,cfg):
             if not (stage/plan['args'][0][1:]).is_file():raise ValueError('Forge installer lacks supported unix_args.txt')
         (stage/'eula.txt').write_text('eula=true\n')
         pack_properties(stage/'server.properties')
+        if spec.white_list is not None:
+            with (stage/'server.properties').open('a') as f:
+                f.write('white-list='+str(spec.white_list).lower()+'\n')
         mc.update_properties(stage/'server.properties',spec.port,cfg.get('bind_address','127.0.0.1'))
         write(stage/'.adaptive-instance.json',{'id':entry['id'],'plan':plan})
         stage.rename(data)
@@ -117,13 +122,15 @@ def launch(slot,root,cfg):
     mc.update_properties(data/'server.properties',spec.port,cfg.get('bind_address','127.0.0.1'))
     (data/'eula.txt').write_text('eula=true\n')
     args=[java,'-Xms512M',f'-Xmx{spec.memory_mb}M',*plan['args'],'nogui']
+    mc_console.attach_stdin(slot)
     os.chdir(data);os.execve(java,args,env(root))
 
 if __name__=='__main__':
-    if len(sys.argv)!=3 or sys.argv[1] not in ('build','run','clean') or sys.argv[2] not in SLOTS:sys.exit(2)
+    if len(sys.argv)!=3 or sys.argv[1] not in ('build','run','clean','settings') or sys.argv[2] not in SLOTS:sys.exit(2)
     mode,slot=sys.argv[1:];root=WORK/slot;cfg=read(CONFIG)['minecraft']
     if mode=='clean':clean(root)
     elif mode=='run':launch(slot,root,cfg)
+    elif mode=='settings':mc_settings.apply(root,read(CONTROL/slot/'settings.json'))
     else:
         try:build(slot,root,cfg);write(root/'result.json',{'ok':True})
         except Exception as e:
