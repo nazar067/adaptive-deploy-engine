@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 from model import CONFIG,CONTROL,WORK
 from mc_instances import SLOTS,Spec
@@ -94,6 +95,13 @@ if __name__=='__main__':
     else:
         try:build(slot,root,cfg);write(root/'result.json',{'ok':True})
         except Exception as e:
-            # This journal is local to the administrator; do not print arbitrary provider content.
-            print('Minecraft build failed:',type(e).__name__,file=sys.stderr)
-            write(root/'result.json',{'ok':False});sys.exit(1)
+            print(
+                'Minecraft build failed:',
+                type(e).__name__,
+                file=sys.stderr
+            )
+
+            traceback.print_exc(file=sys.stderr)
+
+            write(root/'result.json', {'ok': False})
+            sys.exit(1)
