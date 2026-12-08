@@ -48,6 +48,38 @@ def pack_properties(path):
     settings.update({'online-mode':'true','enable-rcon':'false','enable-query':'false'})
     path.write_text(''.join(f'{k}={v}\n' for k,v in settings.items()))
 
+def copy_payload(source: Path, destination: Path):
+    """
+    Copy payload contents without inheriting
+    permissions, SGID, timestamps or extended attributes.
+    """
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError('Invalid payload directory')
+
+    destination.mkdir(
+        mode=0o750,
+        parents=True,
+        exist_ok=True
+    )
+
+    for item in source.iterdir():
+        target = destination / item.name
+
+        if item.is_symlink():
+            raise ValueError(
+                'Symbolic links are not allowed in payload'
+            )
+
+        if item.is_dir():
+            copy_payload(item, target)
+
+        elif item.is_file():
+            shutil.copyfile(item, target)
+            target.chmod(0o640)
+
+        else:
+            raise ValueError('Unsupported payload file')
+
 def build(slot,root,cfg):
     control=CONTROL/slot; entry=read(control/'plan.json');spec=Spec.model_validate(entry['spec']);plan=entry['plan'];java=find_java(cfg,plan['java_major'])
     data=root/'data';marker=data/'.adaptive-instance.json'
@@ -57,7 +89,7 @@ def build(slot,root,cfg):
     stage=Path(tempfile.mkdtemp(prefix='.stage-',dir=root))
     stage.chmod(0o750)
     try:
-        shutil.copytree(control/'payload',stage,dirs_exist_ok=True)
+        copy_payload(control / 'payload', stage)
         for name,sha in plan['payload_sha256'].items():
             file=stage/name
             if not file.resolve().is_relative_to(stage.resolve()) or mc.hash_file(file)!=sha:raise ValueError('Payload integrity mismatch')
