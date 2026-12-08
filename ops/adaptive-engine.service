@@ -9,6 +9,7 @@ WorkingDirectory=/opt/adaptive-deploy-engine
 RuntimeDirectory=adaptive-engine
 RuntimeDirectoryMode=0750
 UMask=0027
+EnvironmentFile=-/etc/adaptive-engine/curseforge.env
 ExecStart=/opt/adaptive-deploy-engine/.venv/bin/uvicorn main:app --uds /run/adaptive-engine/engine.sock --no-access-log --workers 1
 Restart=on-failure
 RestartSec=3

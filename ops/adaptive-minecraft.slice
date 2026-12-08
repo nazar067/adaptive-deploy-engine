@@ -1,0 +1,6 @@
+[Unit]
+Description=Resource limit for managed Minecraft instances
+[Slice]
+MemoryHigh=40%
+MemoryMax=50%
+CPUQuota=600%

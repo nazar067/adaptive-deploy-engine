@@ -1,0 +1,33 @@
+[Unit]
+Description=AdaptiveDeploy Minecraft (%i)
+After=network-online.target
+ConditionPathExists=/var/lib/adaptive-engine/control/%i/launch.json
+[Service]
+Slice=adaptive-minecraft.slice
+User=adaptive-%i
+Group=adaptive-%i
+WorkingDirectory=/var/lib/adaptive-workloads/%i
+ExecStart=/opt/adaptive-deploy-engine/.venv/bin/python /opt/adaptive-deploy-engine/mc_worker.py run %i
+Restart=on-failure
+TimeoutStopSec=90
+KillSignal=SIGTERM
+RestartSec=5
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/adaptive-workloads/%i
+InaccessiblePaths=-/run/adaptive-engine -/run/adaptive-web -/run/postgresql -/var/lib/adaptive-engine/jobs
+MemoryMax=6G
+TasksMax=256
+CPUQuota=150%
+[Install]
+WantedBy=multi-user.target

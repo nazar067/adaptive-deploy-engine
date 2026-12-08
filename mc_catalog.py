@@ -1,0 +1,330 @@
+"""Public catalog and verified payload preparation. CurseForge credentials stay in Engine."""
+import hashlib
+import json
+import os
+import re
+import stat
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlencode, urlsplit
+import xml.etree.ElementTree as ET
+import minecraft as mc
+
+MR = 'https://api.modrinth.com/v2'
+CF = 'https://api.curseforge.com/v1'
+FAB = 'https://meta.fabricmc.net/v2'
+FORGE = 'https://maven.minecraftforge.net/net/minecraftforge/forge'
+API_HOSTS = {'api.modrinth.com', 'api.curseforge.com', 'meta.fabricmc.net', 'maven.minecraftforge.net'}
+CF_CDN = {'edge.forgecdn.net', 'mediafilez.forgecdn.net', 'media.forgecdn.net'}
+DOWNLOAD_HOSTS = API_HOSTS | CF_CDN | {'cdn.modrinth.com'}
+LIMIT = 512 * 1024**2
+TOTAL = 3 * 1024**3
+LOADER = {'forge': 1, 'fabric': 4}
+TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+\-]{0,99}\Z')
+
+class CatalogError(ValueError):
+    pass
+
+def token(s):
+    if not isinstance(s,str) or not TOKEN.fullmatch(s) or '..' in s:
+        raise CatalogError('Invalid catalog identifier')
+    return s
+
+def cf_id(s):
+    s = str(s)
+    if not re.fullmatch(r'[1-9][0-9]{0,11}',s):
+        raise CatalogError('Invalid CurseForge identifier')
+    return s
+
+def open_url(url, hosts, key=None):
+    # No automatic redirects, and never forward a CurseForge key outside its own hosts.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), mc.NoRedirect())
+    for _ in range(4):
+        p = urlsplit(url)
+        if p.scheme != 'https' or p.hostname not in hosts or p.username or p.password or p.port not in (None,443):
+            raise CatalogError('Unapproved provider URL')
+        headers = {'User-Agent':'AdaptiveDeploy/0.3 (github.com/nazar067/adaptive-deploy-engine)'}
+        if key and p.hostname in CF_CDN | {'api.curseforge.com'}:
+            headers['x-api-key'] = key
+        try:
+            return opener.open(urllib.request.Request(url,headers=headers),timeout=15)
+        except urllib.error.HTTPError as e:
+            if e.code in (301,302,303,307,308) and e.headers.get('Location'):
+                url = e.headers['Location']; e.close(); continue
+            code=e.code; e.close()
+            raise CatalogError(f'Provider HTTP {code}') from None
+    raise CatalogError('Too many provider redirects')
+
+def raw(url, key=None):
+    with open_url(url,API_HOSTS,key) as r:
+        data=r.read(8*1024**2+1)
+    if len(data)>8*1024**2: raise CatalogError('Provider metadata too large')
+    return data
+
+def get(url,key=None): return json.loads(raw(url,key))
+
+def cf_key():
+    key=os.environ.get('CURSEFORGE_API_KEY','')
+    if not key: raise CatalogError('CurseForge API key not configured')
+    return key
+
+def cf(path, params=None):
+    return get(CF+path+('?' + urlencode(params) if params else ''),cf_key())['data']
+
+def loader_versions(game, loader):
+    token(game)
+    if loader=='fabric':
+        return [v['loader']['version'] for v in get(f'{FAB}/versions/loader/{game}') if v['loader'].get('stable')][:100]
+    if loader=='forge':
+        # Modern Forge uses unix_args.txt; legacy builds are intentionally excluded.
+        if re.fullmatch(r'1\.(?:[0-9]|1[0-6])(?:\.\d+)?',game): return []
+        data=ET.fromstring(raw(FORGE+'/maven-metadata.xml'))
+        return [x.text[len(game)+1:] for x in reversed(data.findall('./versioning/versions/version')) if x.text and x.text.startswith(game+'-') and TOKEN.fullmatch(x.text[len(game)+1:])][:100]
+    return []
+
+def catalog_search(provider, kind, query, game, loader):
+    token(game)
+    if loader not in LOADER or kind not in ('mod','modpack'): raise CatalogError('Unsupported catalog filter')
+    if provider=='modrinth':
+        facets=[[f'project_type:{kind}'],[f'versions:{game}'],[f'categories:{loader}']]
+        if kind=='mod': facets.append(['server_side:required','server_side:optional'])
+        data=get(MR+'/search?'+urlencode({'query':query,'facets':json.dumps(facets),'limit':20}))['hits']
+        return [{'id':x['project_id'],'name':x['title']} for x in data]
+    if provider=='curseforge':
+        data=cf('/mods/search',{'gameId':432,'classId':6 if kind=='mod' else 4471,'searchFilter':query,'gameVersion':game,'modLoaderType':LOADER[loader],'pageSize':20})
+        return [{'id':str(x['id']),'name':x['name']} for x in data]
+    raise CatalogError('Unknown provider')
+
+def mr_versions(project,game,loader):
+    return get(f'{MR}/project/{token(project)}/version?'+urlencode({'game_versions':json.dumps([game]),'loaders':json.dumps([loader])}))
+
+def cf_versions(project,game,loader):
+    return cf(f'/mods/{cf_id(project)}/files',{'gameVersion':game,'modLoaderType':LOADER[loader],'pageSize':50})
+
+def project_versions(provider,project,game,loader,kind):
+    token(game)
+    if loader not in LOADER: raise CatalogError('Unsupported loader')
+    if provider=='modrinth':
+        return [{'id':v['id'],'name':v['version_number']} for v in mr_versions(project,game,loader) if v.get('version_type')=='release'][:50]
+    if provider=='curseforge':
+        return [{'id':str(v['id']),'name':v['displayName']} for v in cf_versions(project,game,loader) if v.get('isAvailable') and not v.get('isServerPack')][:50]
+    raise CatalogError('Unknown provider')
+
+def safe_relative(value):
+    if not isinstance(value,str) or '\\' in value or '\0' in value or len(value)>512:
+        raise CatalogError('Invalid archive path')
+    parts=value.split('/')
+    if any(p in ('','.','..') or ':' in p for p in parts): raise CatalogError('Invalid archive path')
+    return Path(*parts)
+
+CONTENT_DIRS={'mods','config','defaultconfigs','kubejs','scripts','datapacks','resourcepacks','global_packs','patchouli_books','openloader','crafttweaker','serverconfig'}
+
+def content_path(value):
+    p=safe_relative(value)
+    if len(p.parts)<2 or p.parts[0] not in CONTENT_DIRS:
+        raise CatalogError('Pack contains unsupported server content path')
+    if p.parts[0]=='mods' and (len(p.parts)!=2 or p.suffix.lower()!='.jar'):
+        raise CatalogError('Unsupported mod file path')
+    return p
+
+class Payload:
+    def __init__(self,root):
+        self.root=root; self.total=0; self.files=0; self.deadline=time.monotonic()+1800
+    def write(self,stream,dest,hashes=None,size=None,limit=LIMIT,replace=False):
+        if size is not None and (type(size) is not int or not 0<=size<=limit): raise CatalogError('Provider file too large')
+        self.files+=1
+        if self.files>3000: raise CatalogError('Too many pack files')
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        if dest.exists() and not replace: raise CatalogError('Conflicting pack file paths')
+        hs={alg:hashlib.new(alg) for alg in (hashes or {})}
+        count=0
+        with dest.open('wb' if replace else 'xb') as f:
+            while chunk:=stream.read(1024**2):
+                count+=len(chunk); self.total+=len(chunk)
+                if time.monotonic()>self.deadline or count>limit or self.total>TOTAL or (size is not None and count>size): raise CatalogError('Pack download limit exceeded')
+                for h in hs.values():h.update(chunk)
+                f.write(chunk)
+        if (size is not None and count!=size) or any(h.hexdigest().lower()!=hashes[alg].lower() for alg,h in hs.items()):
+            raise CatalogError('Provider checksum or size mismatch')
+    def download(self,url,dest,hashes=None,size=None,key=None,hosts=None):
+        with open_url(url,hosts or DOWNLOAD_HOSTS,key) as r:self.write(r,dest,hashes,size)
+    def overrides(self,z,prefix):
+        prefix=prefix.rstrip('/')+'/'
+        for info in z.infolist():
+            if not info.filename.startswith(prefix) or info.is_dir():continue
+            name=info.filename[len(prefix):]
+            # Never execute supplied launcher scripts, and keep server port/EULA managed by us.
+            if name=='server.properties':
+                if stat.S_ISLNK(info.external_attr>>16):raise CatalogError('Symlink in pack')
+                with z.open(info) as r:self.write(r,self.root/name,size=info.file_size,limit=256*1024,replace=True)
+                continue
+            if '/' not in name:
+                if name in ('server.properties','eula.txt','start.sh','run.sh','start.bat','run.bat','user_jvm_args.txt','README.txt','README.md','options.txt','icon.png'):continue
+                raise CatalogError('Unsupported top-level pack override')
+            p=content_path(name)
+            if stat.S_ISLNK(info.external_attr>>16):raise CatalogError('Symlink in pack')
+            with z.open(info) as r:self.write(r,self.root/p,size=info.file_size,replace=True)
+
+def mr_file(v,suffix):
+    files=[f for f in v['files'] if f['filename'].lower().endswith(suffix)]
+    if not files:raise CatalogError('No matching provider file')
+    return next((f for f in files if f.get('primary')),files[0])
+
+def mr_download(payload,f,dest):
+    sha=f['hashes'].get('sha512')
+    if not isinstance(sha,str) or not re.fullmatch('[a-fA-F0-9]{128}',sha):raise CatalogError('Missing Modrinth SHA-512')
+    payload.download(f['url'],dest,{'sha512':sha},f.get('size'),hosts={'cdn.modrinth.com'})
+
+def cf_file(project,version):
+    f=cf(f'/mods/{cf_id(project)}/files/{cf_id(version)}')
+    if str(f['modId'])!=str(project) or not f.get('isAvailable') or not f.get('downloadUrl'):
+        raise CatalogError('CurseForge file unavailable or third-party download prohibited')
+    return f
+
+def cf_download(payload,f,dest):
+    sha=next((x['value'] for x in f.get('hashes',[]) if x['algo']==1),None)
+    if not sha or not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing CurseForge SHA-1')
+    payload.download(f['downloadUrl'],dest,{'sha1':sha},f.get('fileLength'),key=cf_key(),hosts=CF_CDN)
+
+def compatible_mr(project,version,game,loader,kind):
+    p=get(f'{MR}/project/{token(project)}'); v=get(f'{MR}/version/{token(version)}')
+    if v['project_id']!=p['id'] or p['project_type']!=kind or game not in v['game_versions'] or loader not in v['loaders']:
+        raise CatalogError('Modrinth version is incompatible')
+    if p.get('server_side')=='unsupported' or v.get('environment') in ('client_only','singleplayer_only'):
+        raise CatalogError('Client-only Modrinth project')
+    return p,v
+
+def compatible_cf(project,version,game,loader,kind):
+    p=cf('/mods/'+cf_id(project)); f=cf_file(project,version)
+    if p.get('classId')!=(6 if kind=='mod' else 4471) or game not in f['gameVersions'] or loader.lower() not in [x.lower() for x in f['gameVersions']]:
+        raise CatalogError('CurseForge version is incompatible')
+    return p,f
+
+def install_mods(payload,refs,game,loader):
+    chosen={}; incompatible=[]; explicit={(r.provider,r.project_id):r.version_id for r in refs}
+    def add(provider,project,version):
+        key=(provider,str(project)); version=str(version)
+        if key in chosen:
+            if chosen[key]!=version:raise CatalogError('Conflicting dependency versions')
+            return
+        if len(chosen)>=300:raise CatalogError('Too many required mods')
+        chosen[key]=version
+        if provider=='modrinth':
+            p,v=compatible_mr(project,version,game,loader,'mod'); f=mr_file(v,'.jar')
+            mr_download(payload,f,payload.root/content_path('mods/'+f['filename']))
+            for dep in v.get('dependencies',[]):
+                if dep['dependency_type']=='incompatible':incompatible.append(dep);continue
+                if dep['dependency_type']!='required':continue
+                pid=dep.get('project_id'); vid=dep.get('version_id')
+                if vid and not pid:pid=get(f'{MR}/version/{token(vid)}')['project_id']
+                if not pid:raise CatalogError('Unresolved Modrinth dependency')
+                if not vid:
+                    if (provider,pid) in chosen:vid=chosen[(provider,pid)]
+                    elif (provider,pid) in explicit:vid=explicit[(provider,pid)]
+                    else:vid=next((x['id'] for x in mr_versions(pid,game,loader) if x.get('version_type')=='release'),None)
+                if not vid:raise CatalogError('No compatible dependency release')
+                add(provider,pid,vid)
+        else:
+            p,f=compatible_cf(project,version,game,loader,'mod')
+            cf_download(payload,f,payload.root/content_path('mods/'+f['fileName']))
+            for dep in f.get('dependencies',[]):
+                if dep['relationType']==5:incompatible.append({'cf_project':str(dep['modId'])});continue
+                if dep['relationType']!=3:continue
+                pid=str(dep['modId']); vid=chosen.get((provider,pid)) or explicit.get((provider,pid))
+                if not vid:vid=next((str(x['id']) for x in cf_versions(pid,game,loader) if x.get('isAvailable')),None)
+                if not vid:raise CatalogError('No compatible CurseForge dependency')
+                add(provider,pid,vid)
+    for r in refs:add(r.provider,r.project_id,r.version_id)
+    for dep in incompatible:
+        if ('curseforge',dep.get('cf_project')) in chosen or ('modrinth',dep.get('project_id')) in chosen or dep.get('version_id') in chosen.values():
+            raise CatalogError('Incompatible mods selected')
+
+def zip_json(z,name):
+    if len(z.infolist())>10000:raise CatalogError('Too many archive entries')
+    info=z.getinfo(name)
+    if info.file_size>8*1024**2:raise CatalogError('Pack manifest too large')
+    return json.loads(z.read(info))
+
+def install_pack(payload,ref,game,loader,temp):
+    archive=temp/'pack.zip'
+    if ref.provider=='modrinth':
+        _,v=compatible_mr(ref.project_id,ref.version_id,game,loader,'modpack')
+        mr_download(payload,mr_file(v,'.mrpack'),archive)
+        with zipfile.ZipFile(archive) as z:
+            idx=zip_json(z,'modrinth.index.json'); deps=idx['dependencies']; lk='fabric-loader' if loader=='fabric' else 'forge'
+            if idx.get('formatVersion')!=1 or idx.get('game')!='minecraft' or deps.get('minecraft')!=game or set(deps)!={'minecraft',lk}:raise CatalogError('Unsupported pack loader or version')
+            lv=token(deps[lk])
+            for f in idx['files']:
+                if f.get('env',{}).get('server') in ('unsupported','optional'):continue
+                sha=f['hashes']['sha512']
+                if not re.fullmatch('[a-fA-F0-9]{128}',sha):raise CatalogError('Invalid pack hash')
+                p=content_path(f['path']); urls=f['downloads']
+                # Restrict to Modrinth CDN; other allowed-by-format hosts are not supported here.
+                url=next((u for u in urls if urlsplit(u).hostname=='cdn.modrinth.com'),None)
+                if not url:raise CatalogError('Pack uses unsupported download host')
+                payload.download(url,payload.root/p,{'sha512':sha},f['fileSize'],hosts={'cdn.modrinth.com'})
+            payload.overrides(z,'overrides');payload.overrides(z,'server-overrides')
+        return lv
+    _,f=compatible_cf(ref.project_id,ref.version_id,game,loader,'modpack')
+    cf_download(payload,f,archive)
+    with zipfile.ZipFile(archive) as z:
+        idx=zip_json(z,'manifest.json'); m=idx['minecraft']; loaders=[x['id'] for x in m['modLoaders'] if x.get('primary')]
+        if idx.get('manifestVersion')!=1 or m['version']!=game or len(loaders)!=1 or not loaders[0].startswith(loader+'-'):raise CatalogError('Unsupported CurseForge pack loader or version')
+        lv=token(loaders[0][len(loader)+1:])
+        # A published server pack avoids installing client-only mods from the client manifest.
+        server_id=f.get('serverPackFileId')
+        if not server_id:raise CatalogError('CurseForge pack has no published server pack')
+    server=cf_file(ref.project_id,str(server_id)); sp=temp/'server-pack.zip';cf_download(payload,server,sp)
+    with zipfile.ZipFile(sp) as z:
+        if len(z.infolist())>10000:raise CatalogError('Too many archive entries')
+        files=[i for i in z.infolist() if not i.is_dir()]
+        # Common archives have a single enclosing folder.
+        direct=any(i.filename.startswith('mods/') for i in files)
+        prefixes={i.filename.split('/')[0] for i in files if '/' in i.filename}
+        prefix='' if direct else (next(iter(prefixes))+'/' if len(prefixes)==1 else '')
+        count=0
+        for i in files:
+            if not i.filename.startswith(prefix):continue
+            name=i.filename[len(prefix):]
+            if name=='server.properties':
+                if stat.S_ISLNK(i.external_attr>>16):raise CatalogError('Symlink in server pack')
+                with z.open(i) as r:payload.write(r,payload.root/name,size=i.file_size,limit=256*1024)
+                continue
+            if '/' not in name or name.split('/')[0] not in CONTENT_DIRS:continue
+            p=content_path(name)
+            if stat.S_ISLNK(i.external_attr>>16):raise CatalogError('Symlink in server pack')
+            with z.open(i) as r:payload.write(r,payload.root/p,size=i.file_size)
+            if p.parts[0]=='mods':count+=1
+        if not count:raise CatalogError('Server pack does not contain directly installable mods')
+    return lv
+
+def prepare(spec,root):
+    """Only downloads and parses data. Never runs installer or mod code as Engine."""
+    import tempfile
+    payload=Payload(root)
+    game,loader,lv=spec.version,spec.loader,spec.loader_version
+    artifact,major=mc.server_metadata(game)
+    mc.download_jar(root/'server.jar',artifact)
+    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        if spec.pack:lv=install_pack(payload,spec.pack,game,loader,Path(tmp))
+        elif spec.mods:install_mods(payload,spec.mods,game,loader)
+    args=[]
+    if loader=='fabric':
+        if lv not in loader_versions(game,loader):raise CatalogError('Fabric loader is not supported for this game version')
+        installer=next((v['version'] for v in get(FAB+'/versions/installer') if v.get('stable')),None)
+        if not installer:raise CatalogError('No stable Fabric installer')
+        payload.download(f'{FAB}/versions/loader/{token(game)}/{token(lv)}/{token(installer)}/server/jar',root/'fabric.jar',hosts={'meta.fabricmc.net'})
+        args=['-jar','fabric.jar']
+    elif loader=='forge':
+        if lv not in loader_versions(game,loader):raise CatalogError('Forge loader is not supported for this game version')
+        coord=token(game+'-'+lv); url=f'{FORGE}/{coord}/forge-{coord}-installer.jar'
+        sha=raw(url+'.sha1').decode().strip().split()[0]
+        if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing Forge installer checksum')
+        payload.download(url,root/'forge-installer.jar',{'sha1':sha},hosts={'maven.minecraftforge.net'})
+        args=['@libraries/net/minecraftforge/forge/'+coord+'/unix_args.txt']
+    else:args=['-jar','server.jar']
+    hashes={str(p.relative_to(root)):mc.hash_file(p) for p in root.rglob('*') if p.is_file()}
+    return {'java_major':major,'loader_version':lv,'args':args,'payload_sha256':hashes}

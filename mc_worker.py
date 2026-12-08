@@ -1,0 +1,99 @@
+"""Minecraft build/run/cleanup. Runs only as the assigned workload UID."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from model import CONFIG,CONTROL,WORK
+from mc_instances import SLOTS,Spec
+from mc_runtime import find_java
+import minecraft as mc
+
+os.umask(0o027)
+
+def read(path):return json.loads(path.read_text())
+def write(path,data):
+    tmp=path.with_name(path.name+'.tmp');tmp.unlink(missing_ok=True)
+    with tmp.open('x') as f:json.dump(data,f)
+    tmp.replace(path)
+
+def env(root):return {'PATH':'/usr/bin:/bin','HOME':str(root),'LANG':'C.UTF-8'}
+
+def clean(root):
+    # No privileges; symlinks are unlinked, never traversed by rmtree.
+    for p in root.iterdir():
+        if p.is_dir() and not p.is_symlink():shutil.rmtree(p)
+        else:p.unlink()
+
+def pack_properties(path):
+    # Preserve only known gameplay settings. Never import network/authentication settings or
+    # arbitrary properties with escaped names/continued lines from a third-party archive.
+    allowed={'level-type','level-name','level-seed','generator-settings','difficulty','gamemode',
+             'max-players','view-distance','simulation-distance','motd','spawn-protection',
+             'allow-flight','allow-nether','hardcore','pvp','force-gamemode','generate-structures',
+             'max-world-size','spawn-monsters','spawn-animals','spawn-npcs','white-list',
+             'enforce-whitelist','max-tick-time','enable-command-block','sync-chunk-writes'}
+    settings={}
+    if path.exists():
+        if path.stat().st_size>256*1024:raise ValueError('Pack server.properties too large')
+        for line in path.read_text(errors='replace').splitlines():
+            key,sep,value=line.partition('=')
+            if not sep or key not in allowed or len(value)>4096 or value.endswith('\\') or any(ord(ch)<32 for ch in value):continue
+            if key=='level-name' and not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}',value):continue
+            settings[key]=value
+    settings.update({'online-mode':'true','enable-rcon':'false','enable-query':'false'})
+    path.write_text(''.join(f'{k}={v}\n' for k,v in settings.items()))
+
+def build(slot,root,cfg):
+    control=CONTROL/slot; entry=read(control/'plan.json');spec=Spec.model_validate(entry['spec']);plan=entry['plan'];java=find_java(cfg,plan['java_major'])
+    data=root/'data';marker=data/'.adaptive-instance.json'
+    if data.exists():
+        if marker.is_file() and read(marker).get('id')==entry['id'] and read(marker).get('plan')==plan:return
+        raise ValueError('Existing instance data; delete or repair offline')
+    stage=Path(tempfile.mkdtemp(prefix='.stage-',dir=root))
+    stage.chmod(0o750)
+    try:
+        shutil.copytree(control/'payload',stage,dirs_exist_ok=True)
+        for name,sha in plan['payload_sha256'].items():
+            file=stage/name
+            if not file.resolve().is_relative_to(stage.resolve()) or mc.hash_file(file)!=sha:raise ValueError('Payload integrity mismatch')
+        if spec.loader=='forge':
+            # Execute only the official verified installer as this slot's unprivileged user.
+            subprocess.run([java,'-jar','forge-installer.jar','--installServer'],cwd=stage,env=env(root),check=True,timeout=1500)
+            (stage/'forge-installer.jar').unlink(missing_ok=True)
+            if not (stage/plan['args'][0][1:]).is_file():raise ValueError('Forge installer lacks supported unix_args.txt')
+        (stage/'eula.txt').write_text('eula=true\n')
+        pack_properties(stage/'server.properties')
+        mc.update_properties(stage/'server.properties',spec.port,cfg.get('bind_address','127.0.0.1'))
+        write(stage/'.adaptive-instance.json',{'id':entry['id'],'plan':plan})
+        stage.rename(data)
+    finally:
+        if stage.exists():shutil.rmtree(stage)
+
+def launch(slot,root,cfg):
+    entry=read(CONTROL/slot/'launch.json');spec=Spec.model_validate(entry['spec']);plan=entry['plan'];data=root/'data'
+    if not cfg.get('enabled') or spec.port not in mc.port_range(cfg):raise ValueError('Minecraft disabled or port outside range')
+    if read(data/'.adaptive-instance.json')!={'id':entry['id'],'plan':plan}:raise ValueError('Instance data mismatch')
+    java=find_java(cfg,plan['java_major'])
+    if spec.loader in ('vanilla','fabric'):
+        name='fabric.jar' if spec.loader=='fabric' else 'server.jar'
+        if mc.hash_file(data/name)!=plan['payload_sha256'][name]:raise ValueError('Launcher integrity mismatch')
+    mc.update_properties(data/'server.properties',spec.port,cfg.get('bind_address','127.0.0.1'))
+    (data/'eula.txt').write_text('eula=true\n')
+    args=[java,'-Xms512M',f'-Xmx{spec.memory_mb}M',*plan['args'],'nogui']
+    os.chdir(data);os.execve(java,args,env(root))
+
+if __name__=='__main__':
+    if len(sys.argv)!=3 or sys.argv[1] not in ('build','run','clean') or sys.argv[2] not in SLOTS:sys.exit(2)
+    mode,slot=sys.argv[1:];root=WORK/slot;cfg=read(CONFIG)['minecraft']
+    if mode=='clean':clean(root)
+    elif mode=='run':launch(slot,root,cfg)
+    else:
+        try:build(slot,root,cfg);write(root/'result.json',{'ok':True})
+        except Exception as e:
+            # This journal is local to the administrator; do not print arbitrary provider content.
+            print('Minecraft build failed:',type(e).__name__,file=sys.stderr)
+            write(root/'result.json',{'ok':False});sys.exit(1)

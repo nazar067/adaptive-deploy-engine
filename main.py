@@ -6,6 +6,8 @@ from fastapi.responses import JSONResponse
 from model import CONFIG, CONTROL, WORK, JOBS, SLOTS, HEX, Deploy, authorize
 from planner import activation_plan
 import minecraft as mc
+import mc_instances as instances
+from mc_runtime import ensure_java
 
 def current_mc_request():
     p=CONTROL/'minecraft'/'active.json'
@@ -13,6 +15,7 @@ def current_mc_request():
 
 def check_mc_port(req,cfg):
     port=mc.selected_port(req,cfg['minecraft'])
+    if port in instances.reserved_ports(): raise ValueError('Minecraft port is reserved by another instance')
     current=current_mc_request()
     if current and active('minecraft') and mc.selected_port(current,cfg['minecraft'])==port:
         return
@@ -89,6 +92,10 @@ def execute(jid,slot,action,req):
             if slot=='minecraft': check_mc_port(req,cfg)
             previous=json.loads(current.read_text()) if current.exists() else None
             atomic(request,req.model_dump()); event(jid,'Inspect server and resolve target','executed')
+            if slot=='minecraft' and req.minecraft_version:
+                _, major=mc.server_metadata(req.minecraft_version)
+                _, installed=ensure_java(cfg[slot],major)
+                event(jid,f'Java {major}','executed' if installed else 'skipped')
             ctl('start',slot,True); result=read_result(slot)
             # Only fixed step labels are exposed; worker output is not trusted by the API.
             allowed={'checkout','dependencies','build','resolve Git revision','verified Minecraft artifact','EULA','runtime: Java'}
@@ -177,7 +184,7 @@ def minecraft_options():
     current_port=mc.selected_port(current,cfg) if current else None
     running=active('minecraft')
     try:
-        return {'versions':[v['id'] for v in mc.versions()], 'ports':[p for p in mc.port_range(cfg) if (running and p==current_port) or mc.port_free(p)]}
+        return {'versions':[v['id'] for v in mc.versions()], 'ports':[p for p in mc.port_range(cfg) if p not in instances.reserved_ports() and ((running and p==current_port) or mc.port_free(p))]}
     except (OSError,ValueError,KeyError):
         raise HTTPException(503,'Minecraft metadata unavailable or configuration invalid')
 
@@ -199,3 +206,5 @@ def deploy(req:Deploy):
 def service_action(slot:str,action:str):
     if action not in ('start','stop'): raise HTTPException(404,'Unknown action')
     return enqueue(slot,action)
+
+instances.install_routes(app,executor)

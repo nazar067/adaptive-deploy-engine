@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+[[ $EUID -eq 0 && $# -eq 1 ]] || exit 2
+case "$1" in 8|11|16|17|21|25) ;; *) exit 2 ;; esac
+# The argument is an exact allowlisted integer. Do not execute user-controlled files.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive
+/usr/bin/apt-get -o DPkg::Lock::Timeout=120 update
+/usr/bin/apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove --no-install-recommends "openjdk-$1-jre-headless"

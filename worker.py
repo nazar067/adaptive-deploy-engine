@@ -4,6 +4,7 @@ from pathlib import Path
 from model import CONFIG, CONTROL, WORK, SLOTS, HEX, Deploy, authorize
 from planner import release_plan
 import minecraft as mc
+from mc_runtime import find_java
 
 os.umask(0o027)
 
@@ -44,7 +45,7 @@ def build(slot, cfg, root):
             run(['/usr/bin/java','-version'],env=env)
         else:
             artifact, major=mc.server_metadata(req.minecraft_version)
-            java=mc.java_path(cfg[slot],major)
+            java=find_java(cfg[slot],major)
             mc.verify_java(java,major)
             sha=hashlib.sha256(json.dumps({'version':req.minecraft_version,'sha1':artifact['sha1'],'java':major},sort_keys=True).encode()).hexdigest()
             release=releases/sha
@@ -139,7 +140,7 @@ def launch(slot,cfg,root):
         if req.minecraft_version is not None:
             meta=json.loads((release/'minecraft.json').read_text())
             if meta['version']!=req.minecraft_version or digest(release/'server.jar')!=meta['sha256']: raise ValueError('Artifact mismatch')
-            java=mc.java_path(cfg[slot],meta['java_major'])
+            java=find_java(cfg[slot],meta['java_major'])
         (cwd/'eula.txt').write_text('eula=true\n')
         mc.update_properties(cwd/'server.properties',mc.selected_port(req,cfg[slot]),cfg[slot].get('bind_address','127.0.0.1'))
         args=[java,'-Xms512M','-Xmx1024M','-jar',str(release/'server.jar'),'nogui']
