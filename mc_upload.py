@@ -145,9 +145,9 @@ def scan_directory(directory):
     try:
         result=subprocess.run(['/usr/bin/clamscan','--recursive','--infected','--no-summary',
             '--alert-encrypted=yes','--alert-exceeds-max=yes','--max-filesize=256M',
-            '--max-scansize=512M','--max-files=40000','--fail-if-cvd-older-than=7',str(directory)],
+            '--max-scansize=512M','--max-files=40000','--max-scantime=300000','--fail-if-cvd-older-than=7',str(directory)],
             env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','HOME':'/tmp'},
-            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=240,check=False)
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=480,check=False)
     except (OSError,subprocess.TimeoutExpired):
         raise UploadError('Антивірусна перевірка недоступна або перевищила час очікування. Зверніться до адміністратора.') from None
     if result.returncode==1:
