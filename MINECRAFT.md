@@ -42,7 +42,7 @@ The Engine service loads it; the web client and workload UIDs do not. Restart th
 
 - Vanilla: official dedicated-server releases with an installed or available Java runtime.
 - Fabric: compatible stable loader from Fabric Meta, official generated server launcher.
-- Forge: modern releases (Minecraft 1.17+) with the official verified installer and generated `unix_args.txt`; older Forge launch layouts are not implemented.
+- Forge: Minecraft 1.7.10 through 1.16.5 use legacy server JARs; modern releases use the official verified installer and generated `unix_args.txt`. Not every historical installer or modpack is still operational; see `MINECRAFT-LEGACY-FORGE.md`.
 - Individual mods: Modrinth/CurseForge exact files, game and loader matching, recursive required dependency selection, basic conflict detection. No complete compatibility solver or guarantee that arbitrary mods work together.
 - Modrinth: `.mrpack`, verified SHA-512 entries from `cdn.modrinth.com`, server-required files, common and server overrides. Files that are client-only or optional on server are skipped. Unsupported hosts/paths are rejected. Supported content directories are `mods`, `config`, `defaultconfigs`, `kubejs`, `scripts`, `datapacks`, `resourcepacks`, `global_packs`, `patchouli_books`, `openloader`, `crafttweaker`, `serverconfig`.
 - CurseForge: Forge/Fabric modpacks with a downloadable standard client manifest AND a published server ZIP containing directly installable mods. No arbitrary startup scripts, no downloads that authors have forbidden, and no client-only manifest fallback. The installer does not execute pack-supplied shell scripts. Packs with other layouts or NeoForge/Quilt are not supported.

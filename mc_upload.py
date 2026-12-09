@@ -53,6 +53,35 @@ def maven_mismatch(rule,version):
     return (lo is not None and (v<lo or (v==lo and m[1]=='('))) or (hi is not None and (v>hi or (v==hi and m[4]==')')))
 
 
+def legacy_forge_metadata(z,seen,game,reject):
+    """Inspect FML-era metadata without importing or executing a mod class."""
+    if 'mcmod.info' in seen:
+        if z.getinfo('mcmod.info').file_size>MAX_METADATA:reject('метадані мода завеликі.')
+        data=json.loads(z.read('mcmod.info').decode('utf-8-sig'))
+        mods=data.get('modList',[data] if 'modid' in data else []) if isinstance(data,dict) else data
+        if not isinstance(mods,list) or not all(isinstance(m,dict) for m in mods):reject('некоректний mcmod.info.')
+        for mod in mods:
+            if mod.get('clientSideOnly') is True:reject('мод призначений лише для клієнта Minecraft.')
+            accepted=mod.get('acceptedMinecraftVersions')
+            if accepted and (maven_mismatch(accepted,game) or (isinstance(accepted,str) and VERSION.fullmatch(accepted) and numeric(accepted)!=numeric(game))):reject(f'потрібна інша версія Minecraft: {str(accepted)[:100]}, вибрано {game}.')
+            declared=mod.get('mcversion')
+            if not accepted and isinstance(declared,str) and VERSION.fullmatch(declared):
+                if numeric(declared)[:2]!=numeric(game)[:2] or (declared.count('.')>=2 and numeric(declared)!=numeric(game)):
+                    reject(f'у mcmod.info зазначено Minecraft {declared}, вибрано {game}.')
+        if mods:return
+    # Some old coremods and @Mod classes have no mcmod.info. Recognize their
+    # FML markers, leaving real dependency/range validation to Forge itself.
+    if 'META-INF/MANIFEST.MF' in seen:
+        info=z.getinfo('META-INF/MANIFEST.MF')
+        if info.file_size<=MAX_METADATA and re.search(rb'(?mi)^FMLCorePlugin:[ \t]*[^\r\n]+',z.read(info)):return
+    for info in z.infolist():
+        if info.filename.endswith('.class'):
+            with z.open(info) as f:
+                data=f.read(min(info.file_size,MAX_METADATA))
+            if data.startswith(b'\xca\xfe\xba\xbe') and any(marker in data for marker in (b'Lcpw/mods/fml/common/Mod;',b'Lnet/minecraftforge/fml/common/Mod;')):return
+    reject('не знайдено метаданих старого Forge (mcmod.info, @Mod або FMLCorePlugin).')
+
+
 def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL):
     name=filename(path.name)
     def reject(message):raise UploadError(f'{name}: {message}')
@@ -75,9 +104,13 @@ def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL):
                 seen.add(p)
             markers={'fabric':'fabric.mod.json','forge':'META-INF/mods.toml','neoforge':'META-INF/neoforge.mods.toml'}
             marker=markers[loader]
-            # Early NeoForge releases used mods.toml as well. If the file contains
-            # an explicit neoforge dependency it is handled below; otherwise leave
-            # ambiguous legacy metadata to the loader.
+            old_fml=loader=='forge' and re.fullmatch(r'1\.(?:7|8|9|10|11|12)(?:\.\d+)?',game) is not None
+            if old_fml:
+                if any(m in seen for m in markers.values()):reject('несумісні сучасні метадані мода для старого Forge.')
+                legacy_forge_metadata(z,seen,game,reject)
+                if z.testzip() is not None:reject('пошкоджений JAR (CRC).')
+                return expanded
+            # Early NeoForge releases used mods.toml as well.
             if loader=='neoforge' and marker not in seen and markers['forge'] in seen:
                 marker=markers['forge']
             if marker not in seen:

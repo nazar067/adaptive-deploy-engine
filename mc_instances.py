@@ -177,7 +177,7 @@ def startup_diagnostic(slot,since,spec):
     messages=recent_start_logs(slot,since)
     text='\n'.join(messages)
     patterns=[(r'(?i)outofmemoryerror|could not reserve enough space|oom.kill|out of memory','Недостатньо RAM для запуску. Перевірте Java heap і ліміт systemd.'),
-              (r'(?i)incompatible mods|mod resolution encountered|modloadingexception|missing (?:mandatory |required )?dependenc|requires (?:version|minecraft|fabric|forge|neoforge)|mod .* requires|mod .*needs|unsupportedclassversionerror|wrong minecraft version|is not a valid mod file|missing language provider|requires .* currently|requires .* but','Несумісні моди або відсутні залежності. Перевірте версії Minecraft, завантажувача, Java та всіх модів.'),
+              (r'(?i)incompatible mods|mod resolution encountered|modloadingexception|missingmodsexception|wrongminecraftversionexception|duplicate mod|missing (?:mandatory |required )?dependenc|requires (?:version|minecraft|fabric|forge|neoforge)|mod .* requires|mod .*needs|unsupportedclassversionerror|wrong minecraft version|is not a valid mod file|missing language provider|requires .* currently|requires .* but','Несумісні моди або відсутні залежності. Перевірте версії Minecraft, завантажувача, Java та всіх модів.'),
               (r'(?i)failed to load mods|failed to start the minecraft server|exception in server tick loop|invalid dist|client.only','Помилка запуску модів. Перевірте залежності та чи всі моди підтримують сервер.')]
     for pattern,message in patterns:
         match=re.search(pattern,text)
@@ -251,6 +251,8 @@ def run_job(slot,action):
             try:
                 ctl(slot,'build','start');read_result(slot)
             except (subprocess.SubprocessError,OSError,ValueError):
+                if spec.loader=='forge' and catalog.legacy_forge(spec.version):
+                    raise ValueError(f'Не вдалося встановити старий Forge. Спробуйте новіший реліз Forge для Minecraft {spec.version}; перевірте журнал {unit(slot,"build")}') from None
                 raise ValueError(f'Build failed; inspect journal for {unit(slot,"build")}') from None
             step(slot,'Install Minecraft and loader','executed')
             atomic(p/'launch.json',{'id':r['id'],'spec':spec.model_dump(),'plan':plan},0o640)
@@ -263,12 +265,13 @@ def run_job(slot,action):
             step(slot,'Download and installation','skipped')
         if not mc.port_free(spec.port):raise ValueError('Port became occupied')
         launch_since=int(time.time()*1000)
+        detailed_start=spec.custom_upload or (spec.loader=='forge' and catalog.legacy_forge(spec.version))
         try:
             ctl(slot,'run','start')
-            if spec.custom_upload:check_ready(slot,spec.port,launch_since)
+            if detailed_start:check_ready(slot,spec.port,launch_since)
             else:check_ready(slot,spec.port)
         except Exception:
-            diagnostic=startup_diagnostic(slot,launch_since,spec) if spec.custom_upload else None
+            diagnostic=startup_diagnostic(slot,launch_since,spec) if detailed_start else None
             ctl(slot,'run','stop')
             if diagnostic:raise ValueError(diagnostic) from None
             raise

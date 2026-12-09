@@ -81,7 +81,7 @@ class PackCatalogTests(unittest.TestCase):
         with patch.object(cat,'get',side_effect=[{'project_type':'modpack'},rows]):
             result=cat.pack_versions('modrinth','abc')
         self.assertEqual(result['next_index'],None)
-        self.assertEqual(result['releases'],[{'id':'a','name':'Example','compatibility':[{'loader':'neoforge','game':'1.21.1'}],'channel':'beta'}])
+        self.assertEqual(result['releases'],[{'id':'a','name':'Example','compatibility':[{'loader':'neoforge','game':'1.21.1'}],'channel':'beta'}, {'id':'b','name':'Legacy','compatibility':[{'loader':'forge','game':'1.16.5'}],'channel':''}])
 
     def test_neoforge_spec_requires_pack(self):
         body=dict(name='Example',version='1.21.1',loader='neoforge',port=25567,accept_eula=True)

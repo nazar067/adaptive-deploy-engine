@@ -76,15 +76,86 @@ def cf_key():
 def cf(path, params=None):
     return get(CF+path+('?' + urlencode(params, quote_via=quote) if params else ''),cf_key())['data']
 
+# Forge's pre-Java-module installers produce a runnable JAR at the server root.
+# Limit the legacy support window to release versions from 1.7.10 onwards.
+def legacy_forge(game):
+    if not re.fullmatch(r'1\.\d+(?:\.\d+)?',game):return False
+    parts=tuple(map(int,game.split('.')))
+    return (1,7,10)<=parts<(1,17)
+
+
+def supported_forge_game(game):
+    if not re.fullmatch(r'\d+\.\d+(?:\.\d+)?',game):return False
+    return tuple(map(int,game.split('.')))>=(1,7,10)
+
+
+def forge_coordinates(game):
+    """Map display versions to real Maven coordinates, including old branch suffixes."""
+    token(game)
+    if not supported_forge_game(game):return {}
+    data=ET.fromstring(raw(FORGE+'/maven-metadata.xml'))
+    builds={}
+    for node in reversed(data.findall('./versioning/versions/version')):
+        coord=node.text or ''
+        if not coord.startswith(game+'-') or not TOKEN.fullmatch(coord) or '..' in coord:continue
+        version=coord[len(game)+1:]
+        if legacy_forge(game):
+            match=re.fullmatch(r'(\d+(?:\.\d+){2,3})(?:-'+re.escape(game)+r')?',version)
+            if not match:continue
+            version=match[1]
+        if not TOKEN.fullmatch(version):continue
+        builds.setdefault(version,[]).append(coord)
+    if legacy_forge(game):
+        builds=dict(sorted(builds.items(),key=lambda x:tuple(map(int,x[0].split('.'))),reverse=True))
+    return builds
+
+
+# Mojang's published mitigations for the older Log4j versions. The object IDs
+# are SHA-1 hashes in the official download links; pin and verify the bytes.
+LEGACY_LOG4J={
+    'log4j2_17-111.xml':'4bb89a97a66f350bc9f73b3ca8509632682aea2e',
+    'log4j2_112-116.xml':'02937d122c86ce73319ef9975b58896fc1b491d1',
+}
+
+
+def legacy_log4j(payload,game):
+    name='log4j2_17-111.xml' if int(game.split('.')[1])<12 else 'log4j2_112-116.xml'
+    sha=LEGACY_LOG4J[name]
+    payload.download(f'https://launcher.mojang.com/v1/objects/{sha}/{name}',payload.root/name,
+                     {'sha1':sha},hosts={'launcher.mojang.com','piston-data.mojang.com'})
+    return '-Dlog4j.configurationFile='+name
+
+
+def forge_installer(payload,game,version):
+    builds=forge_coordinates(game)
+    # Some pack manifests include the old branch suffix. Resolve it only if
+    # the complete coordinate is actually present in Forge's metadata.
+    candidates=builds.get(version,[])
+    if not candidates and legacy_forge(game):
+        candidates=[c for coords in builds.values() for c in coords if c==game+'-'+version]
+    if not candidates:raise CatalogError('Forge loader is not supported for this game version')
+    for coord in candidates:
+        url=f'{FORGE}/{coord}/forge-{coord}-installer.jar'
+        try:sha=raw(url+'.sha1').decode().strip().split()[0]
+        except CatalogError as e:
+            if str(e)=='Provider HTTP 404':continue
+            raise
+        except (UnicodeError,IndexError):raise CatalogError('Missing Forge installer checksum') from None
+        if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing Forge installer checksum')
+        try:payload.download(url,payload.root/'forge-installer.jar',{'sha1':sha},hosts={'maven.minecraftforge.net'})
+        except CatalogError as e:
+            if str(e)=='Provider HTTP 404':continue
+            raise
+        return coord
+    raise CatalogError('Forge installer unavailable for this build; select a newer Forge release for the same Minecraft version')
+
+
 def loader_versions(game, loader):
     token(game)
     if loader=='fabric':
         return [v['loader']['version'] for v in get(f'{FAB}/versions/loader/{game}') if v['loader'].get('stable')][:100]
     if loader=='forge':
-        # Modern Forge uses unix_args.txt; legacy builds are intentionally excluded.
-        if re.fullmatch(r'1\.(?:[0-9]|1[0-6])(?:\.\d+)?',game): return []
-        data=ET.fromstring(raw(FORGE+'/maven-metadata.xml'))
-        return [x.text[len(game)+1:] for x in reversed(data.findall('./versioning/versions/version')) if x.text and x.text.startswith(game+'-') and TOKEN.fullmatch(x.text[len(game)+1:])][:100]
+        return list(forge_coordinates(game))[:100]
     if loader=='neoforge':
         parts=game.split('.')
         if len(parts) not in (2,3) or not all(p.isdigit() for p in parts):return []
@@ -207,7 +278,7 @@ def pack_release_rows(versions, provider):
         for loader in loaders:
             for game in games:
                 parts=tuple(int(n) for n in game.split('.'))
-                if loader=='forge' and parts[:1]==(1,) and parts[1]<17:continue
+                if loader=='forge' and not supported_forge_game(game):continue
                 if loader=='neoforge' and parts<(1,20,2):continue
                 compatible.append({'loader':loader,'game':game})
         if not name or not compatible:continue
@@ -473,7 +544,7 @@ def prepare(spec,root,cfg=None):
             for file in files:
                 if not file.is_file() or file.is_symlink():raise CatalogError('Invalid uploaded mod')
                 with file.open('rb') as f:payload.write(f,root/'mods'/mc_upload.filename(file.name),size=file.stat().st_size,limit=mc_upload.MAX_FILE)
-    args=[]
+    args=[];legacy=None
     if loader=='fabric':
         if lv not in loader_versions(game,loader):raise CatalogError('Fabric loader is not supported for this game version')
         installer=next((v['version'] for v in get(FAB+'/versions/installer') if v.get('stable')),None)
@@ -481,12 +552,13 @@ def prepare(spec,root,cfg=None):
         payload.download(f'{FAB}/versions/loader/{token(game)}/{token(lv)}/{token(installer)}/server/jar',root/'fabric.jar',hosts={'meta.fabricmc.net'})
         args=['-jar','fabric.jar']
     elif loader=='forge':
-        if lv not in loader_versions(game,loader):raise CatalogError('Forge loader is not supported for this game version')
-        coord=token(game+'-'+lv); url=f'{FORGE}/{coord}/forge-{coord}-installer.jar'
-        sha=raw(url+'.sha1').decode().strip().split()[0]
-        if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing Forge installer checksum')
-        payload.download(url,root/'forge-installer.jar',{'sha1':sha},hosts={'maven.minecraftforge.net'})
-        args=['@libraries/net/minecraftforge/forge/'+coord+'/unix_args.txt']
+        coord=forge_installer(payload,game,lv)
+        if legacy_forge(game):
+            # Keep the actual coordinate: older installers may output either
+            # forge-<coordinate>.jar or forge-<coordinate>-universal.jar.
+            args=['-jar','adaptive-forge-server.jar']
+            legacy={'coordinate':coord,'log4j_arg':legacy_log4j(payload,game)}
+        else:args=['@libraries/net/minecraftforge/forge/'+coord+'/unix_args.txt']
     elif loader=='neoforge':
         if not spec.pack and not getattr(spec,'custom_upload',False):raise CatalogError('NeoForge requires a modpack or uploaded mods')
         if getattr(spec,'custom_upload',False) and lv not in loader_versions(game,loader):raise CatalogError('NeoForge loader does not support selected Minecraft version')
@@ -500,4 +572,6 @@ def prepare(spec,root,cfg=None):
         args=['@libraries/net/neoforged/neoforge/'+coord+'/unix_args.txt']
     else:args=['-jar','server.jar']
     hashes={str(p.relative_to(root)):mc.hash_file(p) for p in root.rglob('*') if p.is_file()}
-    return {'java_major':major,'loader_version':lv,'args':args,'payload_sha256':hashes}
+    plan={'java_major':major,'loader_version':lv,'args':args,'payload_sha256':hashes}
+    if legacy is not None:plan['legacy_forge']=legacy
+    return plan

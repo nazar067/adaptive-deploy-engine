@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import zipfile
 from pathlib import Path
 from model import CONFIG,CONTROL,WORK
 from mc_instances import SLOTS,Spec,max_heap
@@ -82,6 +83,25 @@ def copy_payload(source: Path, destination: Path):
         else:
             raise ValueError('Unsupported payload file')
 
+def legacy_launcher(stage,game,coordinate):
+    """Select only the exact expected Forge launcher, never an arbitrary JAR."""
+    if not re.fullmatch(re.escape(game)+r'-[0-9]+(?:\.[0-9]+){2,3}(?:-'+re.escape(game)+r')?',coordinate):
+        raise ValueError('Invalid legacy Forge coordinate')
+    base=coordinate.removesuffix('-'+game)
+    candidates=tuple(dict.fromkeys('forge-'+c+suffix+'.jar' for c in (coordinate,base) for suffix in ('','-universal')))
+    for name in candidates:
+        path=stage/name
+        if path.is_symlink() or not path.is_file():continue
+        try:
+            with zipfile.ZipFile(path) as jar:
+                info=jar.getinfo('META-INF/MANIFEST.MF')
+                if info.file_size>65536:continue
+                if not re.search(rb'(?mi)^Main-Class:[ \t]*[^\r\n]+',jar.read(info)):continue
+        except (OSError,ValueError,KeyError,zipfile.BadZipFile):continue
+        return path
+    raise ValueError('Legacy Forge installer did not produce the expected server JAR; choose a newer Forge build')
+
+
 def build(slot,root,cfg):
     control=CONTROL/slot; entry=read(control/'plan.json');spec=Spec.model_validate(entry['spec']);plan=entry['plan'];java=find_java(cfg,plan['java_major'])
     data=root/'data';marker=data/'.adaptive-instance.json'
@@ -98,9 +118,16 @@ def build(slot,root,cfg):
         if spec.loader in ('forge','neoforge'):
             # Execute only the official verified installer as this slot's unprivileged user.
             installer=spec.loader+'-installer.jar'
+            legacy=plan.get('legacy_forge')
+            if legacy:
+                # Old installers use this Mojang server filename, not server.jar.
+                shutil.copyfile(stage/'server.jar',stage/f'minecraft_server.{spec.version}.jar')
             subprocess.run([java,'-jar',installer,'--installServer'],cwd=stage,env=env(root),check=True,timeout=1500)
             (stage/installer).unlink(missing_ok=True)
-            if not (stage/plan['args'][0][1:]).is_file():raise ValueError('Loader installer lacks supported unix_args.txt')
+            if legacy:
+                launcher=legacy_launcher(stage,spec.version,legacy['coordinate'])
+                shutil.copyfile(launcher,stage/'adaptive-forge-server.jar')
+            elif not (stage/plan['args'][0][1:]).is_file():raise ValueError('Loader installer lacks supported unix_args.txt')
         (stage/'eula.txt').write_text('eula=true\n')
         pack_properties(stage/'server.properties')
         if spec.white_list is not None:
@@ -123,7 +150,16 @@ def launch(slot,root,cfg):
         if mc.hash_file(data/name)!=plan['payload_sha256'][name]:raise ValueError('Launcher integrity mismatch')
     mc.update_properties(data/'server.properties',spec.port,cfg.get('bind_address','127.0.0.1'))
     (data/'eula.txt').write_text('eula=true\n')
-    args=[java,'-Xms512M',f'-Xmx{spec.memory_mb}M',*plan['args'],'nogui']
+    jvm_args=[]
+    if legacy:=plan.get('legacy_forge'):
+        mitigation=legacy['log4j_arg']
+        name=mitigation.removeprefix('-Dlog4j.configurationFile=')
+        if name not in ('log4j2_17-111.xml','log4j2_112-116.xml') or mc.hash_file(data/name)!=plan['payload_sha256'][name]:
+            raise ValueError('Legacy Forge Log4j mitigation missing or modified')
+        launcher=data/'adaptive-forge-server.jar'
+        if launcher.is_symlink() or not launcher.is_file():raise ValueError('Legacy Forge server JAR missing')
+        jvm_args.append(mitigation)
+    args=[java,'-Xms512M',f'-Xmx{spec.memory_mb}M',*jvm_args,*plan['args'],'nogui']
     mc_console.attach_stdin(slot)
     os.chdir(data);os.execve(java,args,env(root))
 
