@@ -17,12 +17,12 @@ MR = 'https://api.modrinth.com/v2'
 CF = 'https://api.curseforge.com/v1'
 FAB = 'https://meta.fabricmc.net/v2'
 FORGE = 'https://maven.minecraftforge.net/net/minecraftforge/forge'
-API_HOSTS = {'api.modrinth.com', 'api.curseforge.com', 'meta.fabricmc.net', 'maven.minecraftforge.net'}
+NEOFORGE = 'https://maven.neoforged.net/releases/net/neoforged/neoforge'
+API_HOSTS = {'maven.neoforged.net', 'api.modrinth.com', 'api.curseforge.com', 'meta.fabricmc.net', 'maven.minecraftforge.net'}
 CF_CDN = {'edge.forgecdn.net', 'mediafilez.forgecdn.net', 'media.forgecdn.net'}
 DOWNLOAD_HOSTS = API_HOSTS | CF_CDN | {'cdn.modrinth.com'}
 LIMIT = 512 * 1024**2
-TOTAL = 3 * 1024**3
-LOADER = {'forge': 1, 'fabric': 4}
+LOADER = {'forge': 1, 'fabric': 4, 'neoforge': 6}
 TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+\-]{0,99}\Z')
 
 class CatalogError(ValueError):
@@ -49,6 +49,8 @@ def open_url(url, hosts, key=None):
         headers = {'User-Agent':'AdaptiveDeploy/0.3 (github.com/nazar067/adaptive-deploy-engine)'}
         if key and p.hostname in CF_CDN | {'api.curseforge.com'}:
             headers['x-api-key'] = key
+        if p.hostname == 'api.curseforge.com':
+            headers.update({'Accept':'application/json','User-Agent':'AdaptiveDeploy/0.4'})
         try:
             return opener.open(urllib.request.Request(url,headers=headers),timeout=15)
         except urllib.error.HTTPError as e:
@@ -98,6 +100,73 @@ def catalog_search(provider, kind, query, game, loader):
         return [{'id':str(x['id']),'name':x['name']} for x in data]
     raise CatalogError('Unknown provider')
 
+PACK_PAGE_SIZE = 50
+PACK_MAX_INDEX = 9950
+GAME_RELEASE = re.compile(r'[0-9]+(?:\.[0-9]+){1,2}\Z')
+
+
+def pack_search(provider, query):
+    """Search projects independently of the game version and loader."""
+    if provider == 'modrinth':
+        rows = get(MR+'/search?'+urlencode({'query':query,'facets':json.dumps([['project_type:modpack']]),'limit':20}))['hits']
+        return [{'id':x['project_id'],'name':x['title']} for x in rows]
+    if provider == 'curseforge':
+        rows = cf('/mods/search',{'gameId':432,'classId':4471,'searchFilter':query,'pageSize':20})
+        return [{'id':str(x['id']),'name':x['name']} for x in rows]
+    raise CatalogError('Unknown provider')
+
+
+def pack_release_rows(versions, provider):
+    result=[]
+    for v in versions:
+        if provider == 'modrinth':
+            if v.get('environment') in ('client_only','singleplayer_only') or not any(f.get('filename','').lower().endswith('.mrpack') for f in v.get('files',[])):
+                continue
+            games=v.get('game_versions',[]); loaders=v.get('loaders',[])
+            name=v.get('name') or v.get('version_number'); channel=v.get('version_type','')
+        else:
+            if not v.get('isAvailable') or v.get('isServerPack') or not v.get('serverPackFileId') or not v.get('downloadUrl'):
+                continue
+            games=loaders=v.get('gameVersions',[])
+            name=v.get('displayName'); channel={1:'release',2:'beta',3:'alpha'}.get(v.get('releaseType'),'')
+        games=list(dict.fromkeys(x for x in games if isinstance(x,str) and GAME_RELEASE.fullmatch(x)))
+        loaders=list(dict.fromkeys(x.lower() for x in loaders if isinstance(x,str) and x.lower() in LOADER))
+        compatible=[]
+        for loader in loaders:
+            for game in games:
+                parts=tuple(int(n) for n in game.split('.'))
+                if loader=='forge' and parts[:1]==(1,) and parts[1]<17:continue
+                if loader=='neoforge' and parts<(1,20,2):continue
+                compatible.append({'loader':loader,'game':game})
+        if not name or not compatible:continue
+        result.append({'id':str(v['id']),'name':str(name)[:200],'compatibility':compatible,'channel':channel})
+    return result
+
+
+def pack_versions(provider, project, index=0):
+    """Return actual project releases; UI loads further pages explicitly."""
+    if not isinstance(index,int) or index < 0 or index > PACK_MAX_INDEX or index % PACK_PAGE_SIZE:
+        raise CatalogError('Invalid catalog page')
+    if provider == 'modrinth':
+        project=token(project)
+        p=get(f'{MR}/project/{project}')
+        if p.get('project_type')!='modpack' or p.get('server_side')=='unsupported':
+            raise CatalogError('Not a server-compatible Modrinth pack')
+        rows=get(f'{MR}/project/{project}/version')
+        if not isinstance(rows,list):raise CatalogError('Invalid provider versions')
+        page=rows[index:index+PACK_PAGE_SIZE]; more=index+PACK_PAGE_SIZE<len(rows)
+    elif provider == 'curseforge':
+        project=cf_id(project)
+        p=cf('/mods/'+project)
+        if p.get('classId')!=4471 or p.get('gameId')!=432:
+            raise CatalogError('Not a Minecraft CurseForge modpack')
+        data=get(CF+f'/mods/{project}/files?'+urlencode({'index':index,'pageSize':PACK_PAGE_SIZE}),cf_key())
+        page=data['data']; pagination=data['pagination']
+        more=index+PACK_PAGE_SIZE<int(pagination['totalCount'])
+    else:raise CatalogError('Unknown provider')
+    return {'releases':pack_release_rows(page,provider),'next_index':index+PACK_PAGE_SIZE if more and index<PACK_MAX_INDEX else None}
+
+
 def mr_versions(project,game,loader):
     return get(f'{MR}/project/{token(project)}/version?'+urlencode({'game_versions':json.dumps([game]),'loaders':json.dumps([loader])}))
 
@@ -130,9 +199,19 @@ def content_path(value):
         raise CatalogError('Unsupported mod file path')
     return p
 
+def bounded_setting(cfg, key, default, minimum, maximum):
+    value=cfg.get(key,default)
+    if type(value) is not int or not minimum<=value<=maximum:
+        raise CatalogError(f'Invalid administrator setting: {key}')
+    return value
+
+
 class Payload:
-    def __init__(self,root):
+    def __init__(self,root,cfg=None):
+        cfg=cfg or {}
         self.root=root; self.total=0; self.files=0; self.deadline=time.monotonic()+1800
+        self.archive_limit=bounded_setting(cfg,'max_pack_archive_mb',512,512,2048)*1024**2
+        self.total_limit=bounded_setting(cfg,'max_pack_total_mb',3072,3072,8192)*1024**2
     def write(self,stream,dest,hashes=None,size=None,limit=LIMIT,replace=False):
         if size is not None and (type(size) is not int or not 0<=size<=limit): raise CatalogError('Provider file too large')
         self.files+=1
@@ -144,13 +223,16 @@ class Payload:
         with dest.open('wb' if replace else 'xb') as f:
             while chunk:=stream.read(1024**2):
                 count+=len(chunk); self.total+=len(chunk)
-                if time.monotonic()>self.deadline or count>limit or self.total>TOTAL or (size is not None and count>size): raise CatalogError('Pack download limit exceeded')
+                if time.monotonic()>self.deadline or count>limit or self.total>self.total_limit or (size is not None and count>size): raise CatalogError('Pack download limit exceeded')
                 for h in hs.values():h.update(chunk)
                 f.write(chunk)
         if (size is not None and count!=size) or any(h.hexdigest().lower()!=hashes[alg].lower() for alg,h in hs.items()):
             raise CatalogError('Provider checksum or size mismatch')
     def download(self,url,dest,hashes=None,size=None,key=None,hosts=None):
-        with open_url(url,hosts or DOWNLOAD_HOSTS,key) as r:self.write(r,dest,hashes,size)
+        # Only the two internally named temporary pack archives get the optional larger limit.
+        is_archive=dest.name in ('pack.zip','server-pack.zip') and not dest.is_relative_to(self.root)
+        limit=self.archive_limit if is_archive else LIMIT
+        with open_url(url,hosts or DOWNLOAD_HOSTS,key) as r:self.write(r,dest,hashes,size,limit=limit)
     def overrides(self,z,prefix):
         prefix=prefix.rstrip('/')+'/'
         for info in z.infolist():
@@ -254,7 +336,7 @@ def install_pack(payload,ref,game,loader,temp):
         _,v=compatible_mr(ref.project_id,ref.version_id,game,loader,'modpack')
         mr_download(payload,mr_file(v,'.mrpack'),archive)
         with zipfile.ZipFile(archive) as z:
-            idx=zip_json(z,'modrinth.index.json'); deps=idx['dependencies']; lk='fabric-loader' if loader=='fabric' else 'forge'
+            idx=zip_json(z,'modrinth.index.json'); deps=idx['dependencies']; lk={'fabric':'fabric-loader','forge':'forge','neoforge':'neoforge'}[loader]
             if idx.get('formatVersion')!=1 or idx.get('game')!='minecraft' or deps.get('minecraft')!=game or set(deps)!={'minecraft',lk}:raise CatalogError('Unsupported pack loader or version')
             lv=token(deps[lk])
             for f in idx['files']:
@@ -301,10 +383,10 @@ def install_pack(payload,ref,game,loader,temp):
         if not count:raise CatalogError('Server pack does not contain directly installable mods')
     return lv
 
-def prepare(spec,root):
+def prepare(spec,root,cfg=None):
     """Only downloads and parses data. Never runs installer or mod code as Engine."""
     import tempfile
-    payload=Payload(root)
+    payload=Payload(root,cfg)
     game,loader,lv=spec.version,spec.loader,spec.loader_version
     artifact,major=mc.server_metadata(game)
     mc.download_jar(root/'server.jar',artifact)
@@ -325,6 +407,16 @@ def prepare(spec,root):
         if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing Forge installer checksum')
         payload.download(url,root/'forge-installer.jar',{'sha1':sha},hosts={'maven.minecraftforge.net'})
         args=['@libraries/net/minecraftforge/forge/'+coord+'/unix_args.txt']
+    elif loader=='neoforge':
+        if not spec.pack:raise CatalogError('NeoForge currently requires a published modpack')
+        coord=token(lv); url=f'{NEOFORGE}/{coord}/neoforge-{coord}-installer.jar'
+        sha=raw(url+'.sha1').decode().strip().split()[0]
+        if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing NeoForge installer checksum')
+        payload.download(url,root/'neoforge-installer.jar',{'sha1':sha},hosts={'maven.neoforged.net'})
+        with zipfile.ZipFile(root/'neoforge-installer.jar') as installer:
+            if zip_json(installer,'install_profile.json').get('minecraft')!=game:
+                raise CatalogError('NeoForge installer does not match the selected Minecraft version')
+        args=['@libraries/net/neoforged/neoforge/'+coord+'/unix_args.txt']
     else:args=['-jar','server.jar']
     hashes={str(p.relative_to(root)):mc.hash_file(p) for p in root.rglob('*') if p.is_file()}
     return {'java_major':major,'loader_version':lv,'args':args,'payload_sha256':hashes}

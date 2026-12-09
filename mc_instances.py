@@ -38,10 +38,10 @@ class Spec(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     name: str = Field(min_length=1,max_length=64,pattern=r'^[^\x00-\x1f\x7f]+$')
     version: str = Field(pattern=r'^[0-9][A-Za-z0-9._-]{0,39}$')
-    loader: Literal['vanilla','fabric','forge']='vanilla'
+    loader: Literal['vanilla','fabric','forge','neoforge']='vanilla'
     loader_version: str|None = Field(default=None,pattern=r'^[A-Za-z0-9][A-Za-z0-9._+\-]{0,99}$')
     port: int = Field(ge=1024,le=65535)
-    memory_mb: int = Field(default=2048,ge=512,le=4096)
+    memory_mb: int = Field(default=2048,ge=512,le=12288)
     mods: list[Reference] = Field(default_factory=list,max_length=100)
     pack: Reference|None=None
     accept_eula: bool
@@ -50,6 +50,7 @@ class Spec(BaseModel):
     def valid(self):
         if not self.accept_eula:raise ValueError('Accept Minecraft EULA')
         if self.loader=='vanilla' and (self.mods or self.pack or self.loader_version):raise ValueError('Vanilla cannot install mods')
+        if self.loader=='neoforge' and not self.pack:raise ValueError('NeoForge requires a published modpack')
         if self.loader!='vanilla' and not self.pack and not self.loader_version:raise ValueError('Select loader version')
         if self.pack and (self.mods or self.loader_version):raise ValueError('Pack determines loader version and mod list')
         return self
@@ -59,6 +60,8 @@ class Confirm(BaseModel):
     name:str|None=Field(default=None,max_length=64)
 
 def cfg():return json.loads(CONFIG.read_text())['minecraft']
+def max_heap(c):return catalog.bounded_setting(c,'max_heap_mb',4096,1024,12288)
+
 def enabled():
     c=cfg()
     if not c.get('enabled'):raise HTTPException(403,'Minecraft disabled')
@@ -169,7 +172,7 @@ def installed_mods(slot):
     except OSError:return []
 
 def check_ready(slot,port):
-    deadline=time.monotonic()+180; stable=None
+    deadline=time.monotonic()+catalog.bounded_setting(cfg(),'startup_timeout_seconds',180,60,900); stable=None
     while time.monotonic()<deadline:
         try:
             if active(slot):
@@ -198,6 +201,7 @@ def run_job(slot,action):
         if action=='stop':
             ctl(slot,'run','stop');step(slot,'Stop Minecraft','executed');update(slot,status='succeeded');return
         c=enabled()
+        if spec.memory_mb>max_heap(c):raise ValueError('Java heap exceeds administrator limit')
         if spec.port not in mc.port_range(c):raise ValueError('Port is outside approved range')
         if spec.port in legacy_ports() or any(s!=slot and x['spec']['port']==spec.port for s,x in records()):raise ValueError('Port is reserved')
         if active(slot):
@@ -214,7 +218,7 @@ def run_job(slot,action):
             step(slot,'Resolve Minecraft version','verified')
             _,installed=ensure_java(c,major)
             step(slot,f'Java {major}','executed' if installed else 'skipped')
-            plan=catalog.prepare(spec,p/'payload')
+            plan=catalog.prepare(spec,p/'payload',c)
             if plan['java_major']!=major:raise ValueError('Minecraft metadata changed; retry')
             step(slot,'Download verified provider files','executed')
             atomic(p/'plan.json',{'id':r['id'],'spec':spec.model_dump(),'plan':plan},0o640)
@@ -281,7 +285,7 @@ def list_instances():
 @router.get('/options')
 def options():
     c=enabled()
-    try:return {'versions':[v['id'] for v in mc.versions()],'ports':ports_available(c),'curseforge':bool(os.environ.get('CURSEFORGE_API_KEY')),'limit':len(SLOTS)}
+    try:return {'versions':[v['id'] for v in mc.versions()],'ports':ports_available(c),'curseforge':bool(os.environ.get('CURSEFORGE_API_KEY')),'limit':len(SLOTS),'max_heap_mb':max_heap(c)}
     except (OSError,ValueError,KeyError):raise HTTPException(503,'Minecraft options unavailable')
 
 @router.get('/loaders')
@@ -304,9 +308,24 @@ def versions(provider:Literal['modrinth','curseforge'],kind:Literal['mod','modpa
     except catalog.CatalogError as e:raise HTTPException(400,str(e))
     except (OSError,ValueError,KeyError,TypeError):raise HTTPException(503,'Provider versions unavailable')
 
+@router.get('/pack-search')
+def pack_search(provider:Literal['modrinth','curseforge'],q:str=Query(default='',max_length=100)):
+    enabled()
+    try:return catalog.pack_search(provider,q)
+    except catalog.CatalogError as e:raise HTTPException(400,str(e))
+    except (OSError,ValueError,KeyError,TypeError):raise HTTPException(503,'Pack catalog unavailable')
+
+@router.get('/pack-versions')
+def pack_versions(provider:Literal['modrinth','curseforge'],project:str=Query(max_length=100),index:int=Query(default=0,ge=0,le=9950)):
+    enabled()
+    try:return catalog.pack_versions(provider,project,index)
+    except catalog.CatalogError as e:raise HTTPException(400,str(e))
+    except (OSError,ValueError,KeyError,TypeError):raise HTTPException(503,'Pack versions unavailable')
+
 @router.post('',status_code=202)
 def create(spec:Spec):
     c=enabled()
+    if spec.memory_mb>max_heap(c):raise HTTPException(400,'Java heap exceeds administrator limit')
     with lock:
         if spec.port not in ports_available(c):raise HTTPException(409,'Port unavailable or reserved')
         slot=next((s for s in SLOTS if record(s) is None and (CONTROL/s).is_dir() and (WORK/s).is_dir() and state(s,'run') not in ('active','activating','deactivating') and state(s,'build') not in ('active','activating','deactivating') and state(s,'clean') not in ('active','activating','deactivating') and state(s,'settings') not in ('active','activating','deactivating')),None)

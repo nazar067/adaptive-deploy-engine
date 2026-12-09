@@ -29,6 +29,10 @@
       "21": "/usr/lib/jvm/java-21-openjdk-amd64/bin/java"
     },
     "auto_install_java": true,
-    "auto_firewall": true
+    "auto_firewall": true,
+    "max_heap_mb": 4096,
+    "max_pack_archive_mb": 512,
+    "max_pack_total_mb": 3072,
+    "startup_timeout_seconds": 180
   }
 }

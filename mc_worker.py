@@ -9,7 +9,7 @@ import tempfile
 import traceback
 from pathlib import Path
 from model import CONFIG,CONTROL,WORK
-from mc_instances import SLOTS,Spec
+from mc_instances import SLOTS,Spec,max_heap
 from mc_runtime import find_java
 import minecraft as mc
 import mc_console
@@ -95,11 +95,12 @@ def build(slot,root,cfg):
         for name,sha in plan['payload_sha256'].items():
             file=stage/name
             if not file.resolve().is_relative_to(stage.resolve()) or mc.hash_file(file)!=sha:raise ValueError('Payload integrity mismatch')
-        if spec.loader=='forge':
+        if spec.loader in ('forge','neoforge'):
             # Execute only the official verified installer as this slot's unprivileged user.
-            subprocess.run([java,'-jar','forge-installer.jar','--installServer'],cwd=stage,env=env(root),check=True,timeout=1500)
-            (stage/'forge-installer.jar').unlink(missing_ok=True)
-            if not (stage/plan['args'][0][1:]).is_file():raise ValueError('Forge installer lacks supported unix_args.txt')
+            installer=spec.loader+'-installer.jar'
+            subprocess.run([java,'-jar',installer,'--installServer'],cwd=stage,env=env(root),check=True,timeout=1500)
+            (stage/installer).unlink(missing_ok=True)
+            if not (stage/plan['args'][0][1:]).is_file():raise ValueError('Loader installer lacks supported unix_args.txt')
         (stage/'eula.txt').write_text('eula=true\n')
         pack_properties(stage/'server.properties')
         if spec.white_list is not None:
@@ -113,6 +114,7 @@ def build(slot,root,cfg):
 
 def launch(slot,root,cfg):
     entry=read(CONTROL/slot/'launch.json');spec=Spec.model_validate(entry['spec']);plan=entry['plan'];data=root/'data'
+    if spec.memory_mb>max_heap(cfg):raise ValueError('Java heap exceeds administrator limit')
     if not cfg.get('enabled') or spec.port not in mc.port_range(cfg):raise ValueError('Minecraft disabled or port outside range')
     if read(data/'.adaptive-instance.json')!={'id':entry['id'],'plan':plan}:raise ValueError('Instance data mismatch')
     java=find_java(cfg,plan['java_major'])
