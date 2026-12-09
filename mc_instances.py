@@ -151,6 +151,11 @@ def step(slot,label,status):
     with lock:
         r=record(slot); r['steps'].append({'name':label,'status':status});atomic(CONTROL/slot/'instance.json',r)
 
+def replace_last_step(slot,label,status):
+    with lock:
+        r=record(slot);r['steps'][-1]={'name':label,'status':status};atomic(CONTROL/slot/'instance.json',r)
+
+
 def read_result(slot):
     # The workload owns this file; never follow symlinks, never trust arbitrary error text.
     fd=os.open(WORK/slot/'result.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -237,6 +242,18 @@ def run_job(slot,action):
             raise ValueError('Unexpected running Minecraft instance')
         if not mc.port_free(spec.port):raise ValueError('Port is occupied')
         if not r.get('ready'):
+            if spec.custom_upload:
+                uploads=p/'uploads'
+                step(slot,'Перевірка структури та сумісності JAR','running')
+                try:
+                    mc_upload.validate_directory(uploads,spec)
+                except OSError:raise mc_upload.UploadError('Завантажені моди відсутні або недоступні.') from None
+                replace_last_step(slot,'Перевірка структури та сумісності JAR','verified')
+                step(slot,'Антивірусна перевірка ClamAV','running')
+                def progress(done,total,hits):
+                    replace_last_step(slot,f'ClamAV: {done}/{total} модів (кеш: {hits})','running')
+                hits=mc_upload.scan_directory(uploads,progress)
+                replace_last_step(slot,f'Антивірусна перевірка ClamAV (кеш: {hits})','verified')
             # The payload is Engine-owned, read-only to the workload UID.
             shutil.rmtree(p/'payload',ignore_errors=True)
             (p/'payload').mkdir(mode=0o750)
@@ -282,8 +299,11 @@ def run_job(slot,action):
     except Exception as e:
         # Only known application errors go to browser; other errors are classified, not echoed.
         log.warning('Minecraft %s %s failed: %s',slot,action,type(e).__name__)
-        msg=str(e) if isinstance(e,catalog.CatalogError) or type(e) is ValueError else ('Minecraft disabled' if isinstance(e,HTTPException) else f'{type(e).__name__}; inspect local systemd journal')
+        msg=str(e) if isinstance(e,(catalog.CatalogError,mc_upload.UploadError)) or type(e) is ValueError else ('Minecraft disabled' if isinstance(e,HTTPException) else f'{type(e).__name__}; inspect local systemd journal')
         # json decoder errors are subclasses, not returned verbatim.
+        current=record(slot)
+        if current and current.get('steps') and current['steps'][-1]['status']=='running':
+            replace_last_step(slot,current['steps'][-1]['name'],'failed')
         update(slot,status='failed',error=msg[:300])
     finally:
         with lock:

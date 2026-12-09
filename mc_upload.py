@@ -5,10 +5,10 @@ import json
 import os
 import re
 import stat
-import subprocess
 import tomllib
 import zipfile
 from pathlib import Path
+import mc_antivirus
 
 MIB=1024**2
 MAX_FILE=128*MIB
@@ -140,31 +140,30 @@ def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL):
         raise UploadError(f'{name}: пошкоджений JAR або некоректні метадані.') from None
 
 
-def scan_directory(directory):
-    # Run as Engine UID, never as root, and do not inherit API credentials.
-    try:
-        result=subprocess.run(['/usr/bin/clamscan','--recursive','--infected','--no-summary',
-            '--alert-encrypted=yes','--alert-exceeds-max=yes','--max-filesize=256M',
-            '--max-scansize=512M','--max-files=40000','--max-scantime=300000','--fail-if-cvd-older-than=7',str(directory)],
-            env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','HOME':'/tmp'},
-            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=480,check=False)
-    except (OSError,subprocess.TimeoutExpired):
-        raise UploadError('Антивірусна перевірка недоступна або перевищила час очікування. Зверніться до адміністратора.') from None
-    if result.returncode==1:
-        names=[]
-        for line in result.stdout.decode('utf-8','replace').splitlines():
-            if line.endswith(' FOUND'):
-                candidate=Path(line.split(': ',1)[0]).name
-                if NAME.fullmatch(candidate):names.append(candidate)
-        suffix=': '+', '.join(names)[:180] if names else ''
-        raise UploadError('ClamAV виявив загрозу або перевищення лімітів сканування'+suffix+'. Файли відхилено.')
-    if result.returncode!=0 or result.stderr.strip():
-        raise UploadError('ClamAV не зміг завершити перевірку. Перевірте встановлення та актуальність баз антивіруса.')
+def validate_directory(directory,spec):
+    files=sorted(directory.iterdir())
+    if not 1<=len(files)<=MAX_FILES:raise UploadError('Завантажені моди відсутні або перевищено ліміт.')
+    total=0;expanded=0;names=set()
+    for path in files:
+        name=filename(path.name)
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise UploadError('Некоректний завантажений JAR.')
+        if name.casefold() in names:raise UploadError('Повторювана назва мода.')
+        names.add(name.casefold());total+=info.st_size
+        if not 0<info.st_size<=MAX_FILE or total>MAX_TOTAL:raise UploadError('Перевищено ліміти завантаження модів.')
+        expanded+=inspect_jar(path,spec.loader,spec.version,spec.loader_version,MAX_EXPANDED_TOTAL-expanded)
+    return files
+
+
+def scan_directory(directory,progress=None):
+    try:return mc_antivirus.scan_files(sorted(directory.iterdir()),progress)
+    except mc_antivirus.AntivirusError as e:raise UploadError(str(e)) from None
+    except OSError:raise UploadError('Не вдалося прочитати файл для антивірусної перевірки.') from None
 
 
 def receive_files(files,directory,spec):
     if not 1<=len(files)<=MAX_FILES:raise UploadError(f'Оберіть від 1 до {MAX_FILES} JAR-файлів.')
-    total=0;expanded=0;names=set()
+    total=0;names=set()
     for upload in files:
         name=filename(upload.filename)
         if name.casefold() in names:raise UploadError(f'Повторювана назва мода: {name}')
@@ -175,5 +174,3 @@ def receive_files(files,directory,spec):
                 if size>MAX_FILE or total>MAX_TOTAL:raise UploadError('Ліміт: 128 МіБ на JAR, 512 МіБ на всі файли.')
                 f.write(chunk)
         if not size:raise UploadError(f'{name}: файл порожній.')
-        expanded+=inspect_jar(dest,spec.loader,spec.version,spec.loader_version,MAX_EXPANDED_TOTAL-expanded)
-    scan_directory(directory)

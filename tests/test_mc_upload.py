@@ -28,13 +28,14 @@ def spec(**kw):
 
 
 class UploadTests(unittest.TestCase):
-    def test_multiple_files_and_clean_scan(self):
+    def test_multiple_files_and_deferred_scan(self):
         with tempfile.TemporaryDirectory() as d,patch.object(u,'scan_directory') as scan:
             root=Path(d)
             files=[SimpleNamespace(filename=n,file=io.BytesIO(jar())) for n in ('a.jar','b.jar')]
             u.receive_files(files,root,spec())
             self.assertEqual(sorted(x.name for x in root.iterdir()),['a.jar','b.jar'])
-            scan.assert_called_once_with(root)
+            scan.assert_not_called()
+            self.assertEqual([x.name for x in u.validate_directory(root,spec())],['a.jar','b.jar'])
 
     def test_fabric_mismatch_and_wrong_loader(self):
         with tempfile.TemporaryDirectory() as d:
@@ -66,13 +67,11 @@ class UploadTests(unittest.TestCase):
             with self.assertRaises(u.UploadError):u.inspect_jar(p,'fabric','1.21.1','0.16.14',1)
 
     def test_antivirus_fails_closed(self):
-        for code in (1,2):
-            with patch.object(u.subprocess,'run',return_value=SimpleNamespace(returncode=code,stdout=b'/tmp/a.jar: Test FOUND\n',stderr=b'')):
-                with self.assertRaises(u.UploadError):u.scan_directory(Path('/tmp'))
-        with patch.object(u.subprocess,'run',side_effect=FileNotFoundError):
-            with self.assertRaises(u.UploadError):u.scan_directory(Path('/tmp'))
-        with patch.object(u.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=b'',stderr=b'')) as run:
-            u.scan_directory(Path('/tmp'));self.assertNotIn('CURSEFORGE_API_KEY',run.call_args.kwargs['env'])
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(u.mc_antivirus,'scan_files',side_effect=u.mc_antivirus.AntivirusError('MaxScanTime')):
+                with self.assertRaisesRegex(u.UploadError,'MaxScanTime'):u.scan_directory(Path(d))
+            with patch.object(u.mc_antivirus,'scan_files',side_effect=FileNotFoundError):
+                with self.assertRaises(u.UploadError):u.scan_directory(Path(d))
 
     def test_neoforge_version_list_both_numbering_formats(self):
         xml=b'<metadata><versioning><versions><version>21.1.2</version><version>21.2.1</version><version>26.4.0.3-beta</version><version>26.4.1.1</version></versions></versioning></metadata>'
