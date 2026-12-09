@@ -46,6 +46,8 @@ class AntivirusTests(unittest.TestCase):
             (1,f'{self.a}: Heuristics.Limits.Exceeded.MaxScanTime FOUND',b'','MaxScanTime'),
             (1,f'{self.a}: Eicar-Signature FOUND',b'','Eicar-Signature'),
             (2,f'{self.a}: Not a regular file. ERROR',b'','Not a regular file'),
+            (2,f'{self.a}: INSTREAM size limit exceeded. ERROR',b'','size limit exceeded'),
+            (2,f'{self.a}: INSTREAM size limit exceeded. ERROR',b'connection closed','size limit exceeded'),
             (0,'something OK',b'','не завершив'),
             (2,f'{self.a}: OK',b'','не завершив'),
             (0,f'{self.a}: OK',b'error','не завершив'),
@@ -55,7 +57,7 @@ class AntivirusTests(unittest.TestCase):
                 with self.assertRaisesRegex(av.AntivirusError,expected):av.scan_file(self.a,h,time.monotonic()+5)
         with patch.object(av.subprocess,'run',return_value=result(0,f'{self.a}: OK')) as run:
             av.scan_file(self.a,h,time.monotonic()+5)
-            self.assertEqual(run.call_args.args[0],['/usr/bin/clamdscan',f'--config-file={av.CONFIG}','--fdpass','--no-summary',str(self.a)])
+            self.assertEqual(run.call_args.args[0],['/usr/bin/clamdscan',f'--config-file={av.CONFIG}','--stream','--no-summary',str(self.a)])
             self.assertNotIn('CURSEFORGE_API_KEY',run.call_args.kwargs['env'])
         self.a.write_bytes(b'changed')
         with patch.object(av.subprocess,'run') as run:
@@ -124,7 +126,11 @@ class AntivirusTests(unittest.TestCase):
             with self.assertRaisesRegex(av.AntivirusError,'оновлює бази'):av.generation()
             cmd.return_value='ClamAV 1.5.4/123/'+time.strftime('%a %b %d %H:%M:%S %Y',time.localtime(time.time()-8*86400))
             with self.assertRaisesRegex(av.AntivirusError,'застаріли'):av.generation()
-            conf.write_text(conf.read_text().replace('AlertExceedsMax yes','AlertExceedsMax no'))
+            cmd.return_value=version
+            original=conf.read_text()
+            conf.write_text(original.replace('StreamMaxLength 256M','StreamMaxLength 25M'))
+            with self.assertRaisesRegex(av.AntivirusError,'StreamMaxLength'):av.generation()
+            conf.write_text(original.replace('AlertExceedsMax yes','AlertExceedsMax no'))
             with self.assertRaisesRegex(av.AntivirusError,'AlertExceedsMax'):av.generation()
 
 

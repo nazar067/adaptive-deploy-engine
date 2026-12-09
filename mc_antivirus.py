@@ -1,5 +1,5 @@
 """Bounded local clamd scans and a private, versioned cache of clean results.
-The official clamdscan client passes files over a local Unix socket.
+The official clamdscan client streams file contents over a local Unix socket.
 Uploaded code is never executed or sent to a remote service.
 """
 import concurrent.futures
@@ -18,7 +18,7 @@ SOCKET = Path('/run/clamav/clamd.ctl')
 CONFIG = Path('/etc/clamav/clamd.conf')
 DATABASES = Path('/var/lib/clamav')
 CACHE = Path('/var/lib/adaptive-engine/jobs/antivirus-cache.sqlite3')
-POLICY = 'adaptive-clamd-v2-cli'
+POLICY = 'adaptive-clamd-v3-stream'
 CACHE_TTL = 24 * 3600
 CACHE_LIMIT = 10000
 THREADS = 4
@@ -28,7 +28,7 @@ MAX_REPLY = 4096
 # Explicit, fail-closed settings in the administrator's daemon configuration.
 REQUIRED = {'LocalSocket':str(SOCKET), 'ScanArchive':'yes', 'HeuristicAlerts':'yes',
             'AlertEncrypted':'yes', 'AlertExceedsMax':'yes', 'MaxScanTime':'300000',
-            'MaxFileSize':'256M', 'MaxScanSize':'512M', 'MaxFiles':'40000',
+            'MaxFileSize':'256M', 'MaxScanSize':'512M', 'StreamMaxLength':'256M', 'MaxFiles':'40000',
             'MaxRecursion':'32', 'FailIfCvdOlderThan':'7', 'MaxThreads':'4', 'MaxQueue':'16',
             'DatabaseDirectory':str(DATABASES), 'SelfCheck':'60', 'EnableVersionCommand':'yes'}
 
@@ -154,7 +154,7 @@ def scan_file(path, digest, deadline):
             remaining=deadline-time.monotonic()
             if remaining<=0:raise AntivirusError('Перевищено загальний час антивірусної перевірки збірки.')
             result=subprocess.run(
-                ['/usr/bin/clamdscan',f'--config-file={CONFIG}','--fdpass','--no-summary',str(path)],
+                ['/usr/bin/clamdscan',f'--config-file={CONFIG}','--stream','--no-summary',str(path)],
                 env={'PATH':'/usr/bin:/bin','LANG':'C','HOME':'/tmp'},
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                 timeout=min(remaining,SCAN_TIMEOUT),check=False)
