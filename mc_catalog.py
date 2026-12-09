@@ -85,6 +85,17 @@ def loader_versions(game, loader):
         if re.fullmatch(r'1\.(?:[0-9]|1[0-6])(?:\.\d+)?',game): return []
         data=ET.fromstring(raw(FORGE+'/maven-metadata.xml'))
         return [x.text[len(game)+1:] for x in reversed(data.findall('./versioning/versions/version')) if x.text and x.text.startswith(game+'-') and TOKEN.fullmatch(x.text[len(game)+1:])][:100]
+    if loader=='neoforge':
+        parts=game.split('.')
+        if len(parts) not in (2,3) or not all(p.isdigit() for p in parts):return []
+        if parts[0]=='1':
+            if (int(parts[1]),int(parts[2]) if len(parts)==3 else 0)<(20,2):return []
+            prefix=parts[1]+'.'+(parts[2] if len(parts)==3 else '0')+'.'
+        elif int(parts[0])>=26:
+            prefix='.'.join(parts+(['0'] if len(parts)==2 else []))+'.'
+        else:return []
+        data=ET.fromstring(raw(NEOFORGE+'/maven-metadata.xml'))
+        return [v.text for v in reversed(data.findall('./versioning/versions/version')) if v.text and re.fullmatch(re.escape(prefix)+r'[0-9]+(?:-beta)?',v.text)][:200]
     return []
 
 def catalog_search(provider, kind, query, game, loader):
@@ -454,6 +465,14 @@ def prepare(spec,root,cfg=None):
     with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
         if spec.pack:lv=install_pack(payload,spec.pack,game,loader,Path(tmp))
         elif spec.mods:install_mods(payload,spec.mods,game,loader)
+        elif getattr(spec,'custom_upload',False):
+            import mc_upload
+            uploads=root.parent/'uploads'
+            files=sorted(uploads.iterdir())
+            if not files:raise CatalogError('Завантажені моди відсутні. Створіть сервер повторно.')
+            for file in files:
+                if not file.is_file() or file.is_symlink():raise CatalogError('Invalid uploaded mod')
+                with file.open('rb') as f:payload.write(f,root/'mods'/mc_upload.filename(file.name),size=file.stat().st_size,limit=mc_upload.MAX_FILE)
     args=[]
     if loader=='fabric':
         if lv not in loader_versions(game,loader):raise CatalogError('Fabric loader is not supported for this game version')
@@ -469,7 +488,8 @@ def prepare(spec,root,cfg=None):
         payload.download(url,root/'forge-installer.jar',{'sha1':sha},hosts={'maven.minecraftforge.net'})
         args=['@libraries/net/minecraftforge/forge/'+coord+'/unix_args.txt']
     elif loader=='neoforge':
-        if not spec.pack:raise CatalogError('NeoForge currently requires a published modpack')
+        if not spec.pack and not getattr(spec,'custom_upload',False):raise CatalogError('NeoForge requires a modpack or uploaded mods')
+        if getattr(spec,'custom_upload',False) and lv not in loader_versions(game,loader):raise CatalogError('NeoForge loader does not support selected Minecraft version')
         coord=token(lv); url=f'{NEOFORGE}/{coord}/neoforge-{coord}-installer.jar'
         sha=raw(url+'.sha1').decode().strip().split()[0]
         if not re.fullmatch('[a-fA-F0-9]{40}',sha):raise CatalogError('Missing NeoForge installer checksum')

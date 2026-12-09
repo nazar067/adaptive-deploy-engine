@@ -8,11 +8,15 @@ import socket
 import stat
 import subprocess
 import threading
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Literal
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from pydantic import ValidationError
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from model import CONFIG, CONTROL, WORK
@@ -22,12 +26,14 @@ from mc_runtime import ensure_java
 import mc_console
 import mc_settings
 import mc_mods
+import mc_upload
 
 SLOTS = tuple(f'minecraft-{i:02d}' for i in range(1,11))
 router = APIRouter(prefix='/minecraft/instances')
 lock = threading.RLock()
 working = set()
 mod_downloads = set()
+upload_lock = threading.Lock()
 executor = None
 log = logging.getLogger('adaptive.minecraft')
 
@@ -44,16 +50,18 @@ class Spec(BaseModel):
     loader: Literal['vanilla','fabric','forge','neoforge']='vanilla'
     loader_version: str|None = Field(default=None,pattern=r'^[A-Za-z0-9][A-Za-z0-9._+\-]{0,99}$')
     port: int = Field(ge=1024,le=65535)
-    memory_mb: int = Field(default=2048,ge=512,le=12288)
+    memory_mb: int = Field(default=2048,ge=512,le=16384)
     mods: list[Reference] = Field(default_factory=list,max_length=100)
     pack: Reference|None=None
+    custom_upload: bool=False
     accept_eula: bool
     white_list: bool|None=None  # Preserve older specs; new UI explicitly chooses.
     @model_validator(mode='after')
     def valid(self):
         if not self.accept_eula:raise ValueError('Accept Minecraft EULA')
-        if self.loader=='vanilla' and (self.mods or self.pack or self.loader_version):raise ValueError('Vanilla cannot install mods')
-        if self.loader=='neoforge' and not self.pack:raise ValueError('NeoForge requires a published modpack')
+        if self.loader=='vanilla' and (self.mods or self.pack or self.loader_version or self.custom_upload):raise ValueError('Vanilla cannot install mods')
+        if self.loader=='neoforge' and not (self.pack or self.custom_upload):raise ValueError('NeoForge requires a published modpack or uploaded mods')
+        if self.custom_upload and (self.mods or self.pack or not self.loader_version):raise ValueError('Select a loader version and uploaded mods only')
         if self.loader!='vanilla' and not self.pack and not self.loader_version:raise ValueError('Select loader version')
         if self.pack and (self.mods or self.loader_version):raise ValueError('Pack determines loader version and mod list')
         return self
@@ -63,7 +71,7 @@ class Confirm(BaseModel):
     name:str|None=Field(default=None,max_length=64)
 
 def cfg():return json.loads(CONFIG.read_text())['minecraft']
-def max_heap(c):return catalog.bounded_setting(c,'max_heap_mb',4096,1024,12288)
+def max_heap(c):return catalog.bounded_setting(c,'max_heap_mb',4096,1024,16384)
 
 def enabled():
     c=cfg()
@@ -159,15 +167,44 @@ def installed_mods(slot):
     except (OSError,ValueError):return []
 
 
-def check_ready(slot,port):
-    deadline=time.monotonic()+catalog.bounded_setting(cfg(),'startup_timeout_seconds',180,60,900); stable=None
+def recent_start_logs(slot,since):
+    try:lines=admin_helper('logs',slot,since//1000)
+    except (ValueError,OSError):return []
+    return [x['message'] for x in lines if isinstance(x,dict) and isinstance(x.get('message'),str) and x.get('time',0)>=since]
+
+
+def startup_diagnostic(slot,since,spec):
+    messages=recent_start_logs(slot,since)
+    text='\n'.join(messages)
+    patterns=[(r'(?i)outofmemoryerror|could not reserve enough space|oom.kill|out of memory','Недостатньо RAM для запуску. Перевірте Java heap і ліміт systemd.'),
+              (r'(?i)incompatible mods|mod resolution encountered|modloadingexception|missing (?:mandatory |required )?dependenc|requires (?:version|minecraft|fabric|forge|neoforge)|mod .* requires|mod .*needs|unsupportedclassversionerror|wrong minecraft version|is not a valid mod file|missing language provider|requires .* currently|requires .* but','Несумісні моди або відсутні залежності. Перевірте версії Minecraft, завантажувача, Java та всіх модів.'),
+              (r'(?i)failed to load mods|failed to start the minecraft server|exception in server tick loop|invalid dist|client.only','Помилка запуску модів. Перевірте залежності та чи всі моди підтримують сервер.')]
+    for pattern,message in patterns:
+        match=re.search(pattern,text)
+        if match:
+            # Keep the loader's short diagnostic line, not arbitrary stack dumps.
+            line=next((x.strip() for x in text.splitlines() if re.search(pattern,x)), '')
+            return f'{message} {line[:140]}'
+    return f'Сервер не запустився. Обрано Minecraft {spec.version}, {spec.loader} {spec.loader_version or ""}. Перевірте вкладку «Консоль», сумісність модів та RAM.'
+
+
+def check_ready(slot,port,require_done_since=None):
+    deadline=time.monotonic()+catalog.bounded_setting(cfg(),'startup_timeout_seconds',180,60,900); stable=None; done=require_done_since is None; next_logs=0
     while time.monotonic()<deadline:
+        if require_done_since is not None and time.monotonic()>=next_logs:
+            messages=recent_start_logs(slot,require_done_since)
+            next_logs=time.monotonic()+4
+            if any('Scheduled restart job' in m or 'Main process exited, code=exited, status=' in m or 'Failed with result' in m for m in messages):
+                raise ValueError('Minecraft process failed during startup')
+            done=done or any('Done (' in m and 'For help' in m for m in messages)
         try:
             if active(slot):
                 with socket.create_connection(('127.0.0.1',port),timeout=2):pass
                 if stable is None:stable=time.monotonic()
-                if time.monotonic()-stable>=5:return
-            else:stable=None
+                if done and time.monotonic()-stable>=5:return
+            else:
+                stable=None
+                if require_done_since is not None and state(slot) in ('failed','inactive'):break
         except OSError:stable=None
         time.sleep(2)
     raise ValueError('Minecraft did not open its port; inspect instance journal')
@@ -183,6 +220,7 @@ def run_job(slot,action):
             # Never recursively delete workload-owned paths as Engine/root.
             for f in ('launch.json','plan.json','settings.json'):(p/f).unlink(missing_ok=True)
             shutil.rmtree(p/'payload',ignore_errors=True)
+            shutil.rmtree(p/'uploads',ignore_errors=True)
             with lock:
                 (p/'instance.json').unlink()
             return
@@ -208,7 +246,7 @@ def run_job(slot,action):
             step(slot,f'Java {major}','executed' if installed else 'skipped')
             plan=catalog.prepare(spec,p/'payload',c)
             if plan['java_major']!=major:raise ValueError('Minecraft metadata changed; retry')
-            step(slot,'Download verified provider files','executed')
+            step(slot,'Prepare scanned uploaded mods' if spec.custom_upload else 'Download verified provider files','executed')
             atomic(p/'plan.json',{'id':r['id'],'spec':spec.model_dump(),'plan':plan},0o640)
             try:
                 ctl(slot,'build','start');read_result(slot)
@@ -218,15 +256,23 @@ def run_job(slot,action):
             atomic(p/'launch.json',{'id':r['id'],'spec':spec.model_dump(),'plan':plan},0o640)
             update(slot,ready=True,loader_version=plan['loader_version'],java_major=major)
             shutil.rmtree(p/'payload');(p/'plan.json').unlink(missing_ok=True)
+            shutil.rmtree(p/'uploads',ignore_errors=True)
         else:
             _,installed=ensure_java(c,r['java_major'])
             step(slot,f"Java {r['java_major']}",'executed' if installed else 'skipped')
             step(slot,'Download and installation','skipped')
         if not mc.port_free(spec.port):raise ValueError('Port became occupied')
-        ctl(slot,'run','start')
+        launch_since=int(time.time()*1000)
         try:
-            check_ready(slot,spec.port)
-            sync_firewall(slot,r,'add')
+            ctl(slot,'run','start')
+            if spec.custom_upload:check_ready(slot,spec.port,launch_since)
+            else:check_ready(slot,spec.port)
+        except Exception:
+            diagnostic=startup_diagnostic(slot,launch_since,spec) if spec.custom_upload else None
+            ctl(slot,'run','stop')
+            if diagnostic:raise ValueError(diagnostic) from None
+            raise
+        try:sync_firewall(slot,r,'add')
         except Exception:
             ctl(slot,'run','stop');raise
         step(slot,'Health check','verified');update(slot,status='succeeded')
@@ -277,7 +323,7 @@ def options():
     except (OSError,ValueError,KeyError):raise HTTPException(503,'Minecraft options unavailable')
 
 @router.get('/loaders')
-def loaders(version:str=Query(max_length=40),loader:Literal['fabric','forge']='fabric'):
+def loaders(version:str=Query(max_length=40),loader:Literal['fabric','forge','neoforge']='fabric'):
     enabled()
     try:return catalog.loader_versions(version,loader)
     except (OSError,ValueError,KeyError,TypeError):raise HTTPException(503,'Loader catalog unavailable')
@@ -312,6 +358,10 @@ def pack_versions(provider:Literal['modrinth','curseforge'],project:str=Query(ma
 
 @router.post('',status_code=202)
 def create(spec:Spec):
+    if spec.custom_upload:raise HTTPException(400,'Use the custom mod upload endpoint')
+    return create_instance(spec)
+
+def create_instance(spec:Spec, uploads=None):
     c=enabled()
     if spec.memory_mb>max_heap(c):raise HTTPException(400,'Java heap exceeds administrator limit')
     with lock:
@@ -319,8 +369,57 @@ def create(spec:Spec):
         slot=next((s for s in SLOTS if record(s) is None and (CONTROL/s).is_dir() and (WORK/s).is_dir() and state(s,'run') not in ('active','activating','deactivating') and state(s,'build') not in ('active','activating','deactivating') and state(s,'clean') not in ('active','activating','deactivating') and state(s,'settings') not in ('active','activating','deactivating')),None)
         if not slot:raise HTTPException(409,'Minecraft instance limit reached or slots not installed')
         ident=uuid.uuid4().hex
-        atomic(CONTROL/slot/'instance.json',{'id':ident,'spec':spec.model_dump(),'ready':False,'created_at':int(time.time()),'status':'queued','steps':[],'error':None})
-        queue(slot,'start');return {'id':ident}
+        p=CONTROL/slot
+        try:
+            if uploads is not None:
+                if (p/'uploads').exists():raise HTTPException(409,'Upload slot requires cleanup')
+                (p/'uploads').mkdir(mode=0o700)
+                for file in uploads.iterdir():
+                    shutil.copyfile(file,p/'uploads'/file.name)
+                    (p/'uploads'/file.name).chmod(0o600)
+            atomic(p/'instance.json',{'id':ident,'spec':spec.model_dump(),'ready':False,'created_at':int(time.time()),'status':'queued','steps':[],'error':None})
+            queue(slot,'start')
+        except Exception:
+            (p/'instance.json').unlink(missing_ok=True)
+            shutil.rmtree(p/'uploads',ignore_errors=True)
+            raise
+        return {'id':ident}
+
+
+def validate_and_create(spec,files):
+    c=enabled()
+    if spec.memory_mb>max_heap(c):raise HTTPException(400,'Java heap exceeds administrator limit')
+    if spec.loader_version not in catalog.loader_versions(spec.version,spec.loader):
+        raise HTTPException(400,'Обрана версія завантажувача не підтримує цю версію Minecraft.')
+    with tempfile.TemporaryDirectory(prefix='adaptive-mod-upload-') as tmp:
+        root=Path(tmp)
+        mc_upload.receive_files(files,root,spec)
+        return create_instance(spec,root)
+
+
+@router.post('/custom',status_code=202)
+async def create_custom(request:Request):
+    enabled()
+    length=request.headers.get('content-length','')
+    if not length.isascii() or not length.isdecimal() or len(length)>10:
+        raise HTTPException(411,'Content-Length required')
+    if not 0<int(length)<=mc_upload.MAX_REQUEST:raise HTTPException(413,'Ліміт завантаження: 512 МіБ модів.')
+    if request.headers.get('content-type','').split(';',1)[0].lower()!='multipart/form-data':
+        raise HTTPException(415,'Expected multipart/form-data')
+    if not upload_lock.acquire(blocking=False):raise HTTPException(429,'Інше завантаження модів уже виконується.')
+    try:
+        async with request.form(max_files=mc_upload.MAX_FILES,max_fields=1,max_part_size=32768) as form:
+            raw=form.get('spec');files=form.getlist('files')
+            if not isinstance(raw,str) or not files or any(not isinstance(f,UploadFile) for f in files) or any(k not in ('spec','files') for k in form.keys()):
+                raise HTTPException(400,'Потрібні параметри сервера та JAR-файли.')
+            try:spec=Spec.model_validate_json(raw)
+            except ValidationError:raise HTTPException(400,'Некоректні параметри сервера.') from None
+            if not spec.custom_upload:raise HTTPException(400,'Select custom mod upload')
+            try:return await run_in_threadpool(validate_and_create,spec,files)
+            except mc_upload.UploadError as e:raise HTTPException(400,str(e)) from None
+            except catalog.CatalogError as e:raise HTTPException(400,str(e)) from None
+            except OSError:raise HTTPException(503,'Не вдалося підготувати моди. Перевірте диск та доступність каталогу завантажувачів.') from None
+    finally:upload_lock.release()
 
 
 
