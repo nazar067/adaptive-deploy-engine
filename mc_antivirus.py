@@ -163,7 +163,10 @@ def scan_file(path, digest, deadline):
             reason='перевищено час сканування' if 'MaxScanTime' in sig else 'перевищено ліміт сканування'
             raise AntivirusError(f'{name}: {reason} ({sig}). Перевірку не завершено; файл заблоковано.')
         raise AntivirusError(f'{name}: ClamAV виявив загрозу ({sig}). Файл заблоковано.')
-    raise AntivirusError(f'{name}: ClamAV не підтвердив успішну перевірку. Файл заблоковано.')
+    raise AntivirusError(
+        f'{name}: ClamAV не підтвердив успішну перевірку. '
+        'Файл заблоковано.'
+    )
 
 
 def scan_files(files, progress=None):
