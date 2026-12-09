@@ -1,7 +1,7 @@
 """Bounded local clamd scans and a private, versioned cache of clean results.
-Files are passed by descriptor over a Unix socket, never executed or sent to a remote service.
+The official clamdscan client passes files over a local Unix socket.
+Uploaded code is never executed or sent to a remote service.
 """
-import array
 import concurrent.futures
 import contextlib
 import hashlib
@@ -18,7 +18,7 @@ SOCKET = Path('/run/clamav/clamd.ctl')
 CONFIG = Path('/etc/clamav/clamd.conf')
 DATABASES = Path('/var/lib/clamav')
 CACHE = Path('/var/lib/adaptive-engine/jobs/antivirus-cache.sqlite3')
-POLICY = 'adaptive-clamd-v1'
+POLICY = 'adaptive-clamd-v2-cli'
 CACHE_TTL = 24 * 3600
 CACHE_LIMIT = 10000
 THREADS = 4
@@ -36,15 +36,13 @@ class AntivirusError(ValueError):
     pass
 
 
-def command(name, fd=None, timeout=5):
-    """ClamD protocol: z-prefixed command and NUL-terminated reply; FILDES uses SCM_RIGHTS."""
+def command(name, timeout=5):
+    """Read daemon status over the local socket; file scans use clamdscan."""
+    if name not in (b'PING', b'VERSION'):raise ValueError('Unsupported status command')
     deadline=time.monotonic()+timeout
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(timeout);s.connect(str(SOCKET));s.sendall(b'z'+name+b'\0')
-            if fd is not None:
-                if s.sendmsg([b'x'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])!=1:
-                    raise OSError('incomplete file descriptor send')
             reply=b''
             while b'\0' not in reply:
                 remaining=deadline-time.monotonic()
@@ -141,32 +139,48 @@ def digest_file(path):
 
 
 def scan_file(path, digest, deadline):
+    """Use the official client for a single private, Engine-owned upload."""
+    path=path.absolute(); name=path.name[:130]
     remaining=deadline-time.monotonic()
     if remaining<=0:raise AntivirusError('Перевищено загальний час антивірусної перевірки збірки.')
-    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    def fingerprint(st):return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):raise AntivirusError('Некоректний файл для перевірки.')
-        with os.fdopen(os.dup(fd),'rb') as f:
-            if hashlib.file_digest(f,'sha256').hexdigest()!=digest:raise AntivirusError('Файл змінився під час перевірки.')
-        os.lseek(fd,0,os.SEEK_SET)
-        remaining=deadline-time.monotonic()
-        if remaining<=0:raise AntivirusError('Перевищено загальний час антивірусної перевірки збірки.')
-        try:reply=command(b'FILDES',fd,timeout=min(remaining,SCAN_TIMEOUT))
-        except AntivirusError as e:raise AntivirusError(f'{path.name[:130]}: {e}') from None
-    finally:os.close(fd)
-    if re.fullmatch(r'fd\[\d+\]: OK',reply):return
-    found=re.fullmatch(r'fd\[\d+\]: ([^\r\n]{1,200}) FOUND',reply)
-    name=path.name[:130]
-    if found:
-        sig=found[1][:120]
-        if sig.startswith('Heuristics.Limits.Exceeded'):
-            reason='перевищено час сканування' if 'MaxScanTime' in sig else 'перевищено ліміт сканування'
-            raise AntivirusError(f'{name}: {reason} ({sig}). Перевірку не завершено; файл заблоковано.')
-        raise AntivirusError(f'{name}: ClamAV виявив загрозу ({sig}). Файл заблоковано.')
-    raise AntivirusError(
-        f'{name}: ClamAV не підтвердив успішну перевірку. '
-        'Файл заблоковано.'
-    )
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            info=os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode):raise AntivirusError('Некоректний файл для перевірки.')
+            if hashlib.file_digest(f,'sha256').hexdigest()!=digest or fingerprint(path.lstat())!=fingerprint(info):
+                raise AntivirusError('Файл змінився під час перевірки.')
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise AntivirusError('Перевищено загальний час антивірусної перевірки збірки.')
+            result=subprocess.run(
+                ['/usr/bin/clamdscan',f'--config-file={CONFIG}','--fdpass','--no-summary',str(path)],
+                env={'PATH':'/usr/bin:/bin','LANG':'C','HOME':'/tmp'},
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                timeout=min(remaining,SCAN_TIMEOUT),check=False)
+            if fingerprint(path.lstat())!=fingerprint(info) or fingerprint(os.fstat(f.fileno()))!=fingerprint(info):
+                raise AntivirusError('Файл змінився під час перевірки.')
+    except subprocess.TimeoutExpired:
+        raise AntivirusError(f'{name}: перевищено час очікування ClamAV. Файл заблоковано.') from None
+    except OSError:
+        raise AntivirusError(f'{name}: ClamAV або файл недоступний. Файл заблоковано.') from None
+    lines=[line for line in result.stdout.decode('utf-8','replace').splitlines() if line.strip()]
+    prefix=str(path)+': '
+    if result.returncode==0 and lines==[prefix+'OK'] and not result.stderr.strip():return
+    for line in lines:
+        if line.startswith(prefix) and line.endswith(' FOUND'):
+            sig=line[len(prefix):-len(' FOUND')][:120]
+            sig=''.join(c if c.isprintable() else '?' for c in sig)
+            if sig.startswith('Heuristics.Limits.Exceeded'):
+                reason='перевищено час сканування' if 'MaxScanTime' in sig else 'перевищено ліміт сканування'
+                raise AntivirusError(f'{name}: {reason} ({sig}). Перевірку не завершено; файл заблоковано.')
+            raise AntivirusError(f'{name}: ClamAV виявив загрозу ({sig}). Файл заблоковано.')
+    # Never accept a missing, malformed, contradictory or incomplete result.
+    details=[line[len(prefix):] if line.startswith(prefix) else line for line in lines]
+    details+=result.stderr.decode('utf-8','replace').splitlines()
+    detail=' '.join(details).replace(str(path),name)[:100]
+    detail=''.join(c if c.isprintable() else '?' for c in detail) or 'відсутня відповідь'
+    raise AntivirusError(f'{name}: ClamAV не завершив перевірку (код {result.returncode}): {detail}. Файл заблоковано.')
 
 
 def scan_files(files, progress=None):

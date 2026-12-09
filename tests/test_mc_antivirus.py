@@ -1,4 +1,3 @@
-import array
 import os
 import socket
 import tempfile
@@ -21,8 +20,8 @@ class AntivirusTests(unittest.TestCase):
         self.a=self.root/'a.jar';self.a.write_bytes(b'one');self.b=self.root/'b.jar';self.b.write_bytes(b'two')
         p=patch.object(av,'CACHE',self.root/'cache.sqlite3');p.start();self.addCleanup(p.stop)
 
-    def test_fd_protocol_passes_file_and_reads_nul_reply(self):
-        address=self.root/'socket';errors=[];read=[]
+    def test_status_protocol(self):
+        address=self.root/'socket';errors=[]
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
             server.bind(str(address));server.listen(1);server.settimeout(4)
             def daemon():
@@ -30,29 +29,51 @@ class AntivirusTests(unittest.TestCase):
                     with server.accept()[0] as c:
                         c.settimeout(4);data=b''
                         while not data.endswith(b'\0'):data+=c.recv(1)
-                        self.assertEqual(data,b'zFILDES\0')
-                        _,anc,_,_=c.recvmsg(1,socket.CMSG_SPACE(array.array('i').itemsize))
-                        fds=array.array('i');fds.frombytes(anc[0][2][:fds.itemsize])
-                        try:read.append(os.read(fds[0],100))
-                        finally:os.close(fds[0])
-                        c.sendall(b'fd[17]: OK\0')
+                        self.assertEqual(data,b'zPING\0')
+                        c.sendall(b'PONG\0')
                 except BaseException as e:errors.append(e)
             t=threading.Thread(target=daemon);t.start()
             with patch.object(av,'SOCKET',address):
-                av.scan_file(self.a,av.digest_file(self.a),time.monotonic()+5)
-            t.join(5);self.assertFalse(t.is_alive());self.assertEqual(errors,[]);self.assertEqual(read,[b'one'])
+                self.assertEqual(av.command(b'PING'),'PONG')
+            t.join(5);self.assertFalse(t.is_alive());self.assertEqual(errors,[])
+        with self.assertRaises(ValueError):av.command(b'FILDES')
 
     def test_exact_status_and_detection(self):
         h=av.digest_file(self.a)
-        for reply,expected in [('fd[7]: Heuristics.Limits.Exceeded.MaxScanTime FOUND','MaxScanTime'),('fd[7]: Eicar-Signature FOUND','Eicar-Signature'),('fd[7]: Access denied ERROR','не підтвердив'),('something OK','не підтвердив')]:
-            with self.subTest(reply=reply),patch.object(av,'command',return_value=reply):
+        def result(code,line,stderr=b''):
+            return SimpleNamespace(returncode=code,stdout=(line+'\n').encode(),stderr=stderr)
+        for code,line,stderr,expected in [
+            (1,f'{self.a}: Heuristics.Limits.Exceeded.MaxScanTime FOUND',b'','MaxScanTime'),
+            (1,f'{self.a}: Eicar-Signature FOUND',b'','Eicar-Signature'),
+            (2,f'{self.a}: Not a regular file. ERROR',b'','Not a regular file'),
+            (0,'something OK',b'','не завершив'),
+            (2,f'{self.a}: OK',b'','не завершив'),
+            (0,f'{self.a}: OK',b'error','не завершив'),
+            (0,f'{self.a}: OK\n{self.a}: ERROR',b'','не завершив'),
+        ]:
+            with self.subTest(line=line,code=code),patch.object(av.subprocess,'run',return_value=result(code,line,stderr)):
                 with self.assertRaisesRegex(av.AntivirusError,expected):av.scan_file(self.a,h,time.monotonic()+5)
-        with patch.object(av,'command',return_value='fd[7]: OK') as cmd:
-            av.scan_file(self.a,h,time.monotonic()+5);cmd.assert_called_once()
+        with patch.object(av.subprocess,'run',return_value=result(0,f'{self.a}: OK')) as run:
+            av.scan_file(self.a,h,time.monotonic()+5)
+            self.assertEqual(run.call_args.args[0],['/usr/bin/clamdscan',f'--config-file={av.CONFIG}','--fdpass','--no-summary',str(self.a)])
+            self.assertNotIn('CURSEFORGE_API_KEY',run.call_args.kwargs['env'])
         self.a.write_bytes(b'changed')
-        with patch.object(av,'command') as cmd:
+        with patch.object(av.subprocess,'run') as run:
             with self.assertRaisesRegex(av.AntivirusError,'змінився'):av.scan_file(self.a,h,time.monotonic()+5)
-            cmd.assert_not_called()
+            run.assert_not_called()
+
+    def test_scan_timeout_and_changed_file(self):
+        import subprocess
+        h=av.digest_file(self.a)
+        with patch.object(av.subprocess,'run',side_effect=subprocess.TimeoutExpired('clamdscan',1)):
+            with self.assertRaisesRegex(av.AntivirusError,'час очікування'):av.scan_file(self.a,h,time.monotonic()+5)
+        with patch.object(av.subprocess,'run',side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(av.AntivirusError,'недоступний'):av.scan_file(self.a,h,time.monotonic()+5)
+        def changed(*a,**kw):
+            self.a.write_bytes(b'changed')
+            return SimpleNamespace(returncode=0,stdout=f'{self.a}: OK\n'.encode(),stderr=b'')
+        with patch.object(av.subprocess,'run',side_effect=changed):
+            with self.assertRaisesRegex(av.AntivirusError,'змінився'):av.scan_file(self.a,h,time.monotonic()+5)
 
     def test_cache_hash_and_generation_and_duplicate(self):
         c=self.root/'c.jar';c.write_bytes(b'one');progress=[]
