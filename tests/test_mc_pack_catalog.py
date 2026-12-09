@@ -26,6 +26,43 @@ class PackCatalogTests(unittest.TestCase):
             q=parse_qs(urlsplit(get.call_args.args[0]).query)
             self.assertEqual(json.loads(q['facets'][0]),[['project_type:modpack']])
 
+    def test_cf_search_compacts_acronym_and_prioritizes_matching_titles(self):
+        rows = [
+            {'id': 1126306, 'name': 'Stormtakers', 'downloadCount': 100000000},
+            {'id': 1, 'name': 'All the Mods 10: To the Sky ATM10SKY', 'downloadCount': 100},
+            {'id': 925200, 'name': 'All the Mods 10 - ATM10', 'downloadCount': 1000},
+        ]
+        with patch.object(cat, 'cf', return_value=rows) as cf:
+            result = cat.pack_search('curseforge', ' atm 10 ')
+            self.assertEqual([x['id'] for x in result], ['925200', '1'])
+            args = cf.call_args.args[1]
+            self.assertEqual(args['searchFilter'], 'atm10')
+            self.assertEqual(args['sortField'], 6)
+            self.assertEqual(args['sortOrder'], 'desc')
+            self.assertEqual(args['pageSize'], 50)
+
+    def test_cf_search_retries_original_query_and_rejects_unrelated_rows(self):
+        with patch.object(cat, 'cf', side_effect=[[], [{'id': 1, 'name': 'Stormtakers'}]]) as cf:
+            self.assertEqual(cat.pack_search('curseforge', 'atm 10'), [])
+            self.assertEqual([x.args[1]['searchFilter'] for x in cf.call_args_list], ['atm10', 'atm 10'])
+
+    def test_cf_exact_id_and_url(self):
+        row = {'id': 925200, 'name': 'All the Mods 10 - ATM10', 'slug': 'all-the-mods-10', 'gameId': 432, 'classId': 4471}
+        with patch.object(cat, 'cf', return_value=row) as cf:
+            self.assertEqual(cat.pack_search('curseforge', '925200')[0]['id'], '925200')
+            cf.assert_called_once_with('/mods/925200')
+        with patch.object(cat, 'cf', return_value=[row]) as cf:
+            self.assertEqual(cat.pack_search('curseforge', 'https://www.curseforge.com/minecraft/modpacks/all-the-mods-10')[0]['id'], '925200')
+            self.assertEqual(cf.call_args.args[1]['slug'], 'all-the-mods-10')
+        with patch.object(cat, 'cf', return_value={**row, 'classId': 6}):
+            with self.assertRaises(cat.CatalogError):
+                cat.pack_search('curseforge', '925200')
+
+    def test_cf_encodes_spaces_as_percent20(self):
+        with patch.object(cat, 'cf_key', return_value='fake'), patch.object(cat, 'get', return_value={'data': []}) as get:
+            cat.cf('/mods/search', {'searchFilter': 'atm 10'})
+            self.assertIn('searchFilter=atm%2010', get.call_args.args[0])
+
     def test_cf_pagination_filters_server_files_and_keeps_real_pairs(self):
         files=[{'id':1,'displayName':'ATM10 test','gameVersions':['1.21.1','NeoForge','Java 21'],'isAvailable':True,'serverPackFileId':20,'downloadUrl':'https://example.invalid','releaseType':1},
                {'id':2,'displayName':'Client only','gameVersions':['1.21.1','Forge'],'isAvailable':True,'downloadUrl':'https://example.invalid'},

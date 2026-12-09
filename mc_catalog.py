@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 import xml.etree.ElementTree as ET
 import minecraft as mc
 
@@ -74,7 +74,7 @@ def cf_key():
     return key
 
 def cf(path, params=None):
-    return get(CF+path+('?' + urlencode(params) if params else ''),cf_key())['data']
+    return get(CF+path+('?' + urlencode(params, quote_via=quote) if params else ''),cf_key())['data']
 
 def loader_versions(game, loader):
     token(game)
@@ -105,14 +105,75 @@ PACK_MAX_INDEX = 9950
 GAME_RELEASE = re.compile(r'[0-9]+(?:\.[0-9]+){1,2}\Z')
 
 
+def _search_words(value):
+    return re.findall(r'[^\W_]+', value.casefold())
+
+
+def _pack_match(row, query):
+    """Score title/slug matches independently of provider search ranking."""
+    words = _search_words(query)
+    needle = ''.join(words)
+    if not needle:
+        return 0
+    score = 0
+    for value in (row.get('name', ''), row.get('slug', '')):
+        if not isinstance(value, str):
+            continue
+        parts = _search_words(value)
+        compact = ''.join(parts)
+        if compact == needle:
+            score = max(score, 4)
+        elif needle in parts:
+            score = max(score, 3)
+        elif needle in compact:
+            score = max(score, 2)
+        elif all(word in parts for word in words):
+            score = max(score, 1)
+    return score
+
+
+def _cf_pack_search(query):
+    params = {'gameId': 432, 'classId': 4471, 'pageSize': 50}
+    # Exact project references bypass fuzzy search. No user-supplied URL is fetched.
+    if re.fullmatch(r'[1-9][0-9]{4,11}', query):
+        row = cf('/mods/' + cf_id(query))
+        if row.get('gameId') != 432 or row.get('classId') != 4471:
+            raise CatalogError('Not a Minecraft modpack')
+        return [row]
+    if query.startswith('https://'):
+        url = urlsplit(query)
+        match = re.fullmatch(r'/minecraft/modpacks/([a-z0-9-]+)(?:/.*)?', url.path)
+        if url.hostname not in ('curseforge.com', 'www.curseforge.com') or url.username or url.password or url.port not in (None, 443) or not match:
+            raise CatalogError('Enter a CurseForge Minecraft modpack URL')
+        slug = match.group(1)
+        return [row for row in cf('/mods/search', {**params, 'slug': slug}) if row.get('slug') == slug]
+
+    # CurseForge can tokenize acronym + number searches too broadly (e.g. ATM 10).
+    # Try the compact spelling first, with the original spelling as a fallback.
+    terms = [query]
+    if re.fullmatch(r'[A-Za-z]{2,8}\s+[0-9]{1,4}', query):
+        terms.insert(0, ''.join(query.split()))
+    for term in terms:
+        rows = cf('/mods/search', {**params, 'searchFilter': term,
+                                  'sortField': 6, 'sortOrder': 'desc'})
+        if not query:
+            return rows
+        matched = [row for row in rows if _pack_match(row, query)]
+        if matched:
+            return sorted(matched, key=lambda row: (
+                _pack_match(row, query), row.get('downloadCount') or 0), reverse=True)
+    return []
+
+
 def pack_search(provider, query):
     """Search projects independently of the game version and loader."""
+    query = query.strip()
     if provider == 'modrinth':
         rows = get(MR+'/search?'+urlencode({'query':query,'facets':json.dumps([['project_type:modpack']]),'limit':20}))['hits']
         return [{'id':x['project_id'],'name':x['title']} for x in rows]
     if provider == 'curseforge':
-        rows = cf('/mods/search',{'gameId':432,'classId':4471,'searchFilter':query,'pageSize':20})
-        return [{'id':str(x['id']),'name':x['name']} for x in rows]
+        rows = _cf_pack_search(query)
+        return [{'id':str(x['id']),'name':x['name']} for x in rows[:20]]
     raise CatalogError('Unknown provider')
 
 
