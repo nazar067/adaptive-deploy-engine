@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Literal
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from model import CONFIG, CONTROL, WORK
 import minecraft as mc
@@ -20,11 +21,13 @@ import mc_catalog as catalog
 from mc_runtime import ensure_java
 import mc_console
 import mc_settings
+import mc_mods
 
 SLOTS = tuple(f'minecraft-{i:02d}' for i in range(1,11))
 router = APIRouter(prefix='/minecraft/instances')
 lock = threading.RLock()
 working = set()
+mod_downloads = set()
 executor = None
 log = logging.getLogger('adaptive.minecraft')
 
@@ -150,26 +153,11 @@ def read_result(slot):
     return data
 
 def installed_mods(slot):
-    """List actual regular JARs without following workload-controlled directory symlinks."""
-    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
     try:
-        fd=os.open(WORK/slot,flags)
-        try:
-            d=os.open('data',flags,dir_fd=fd)
-            try:
-                m=os.open('mods',flags,dir_fd=d)
-                try:
-                    with os.scandir(m) as it:
-                        names=[]
-                        for i,entry in enumerate(it):
-                            if i>=3000:break
-                            if entry.name.lower().endswith('.jar') and entry.is_file(follow_symlinks=False):names.append(entry.name[:255])
-                            if len(names)>=300:break
-                        return sorted(names)
-                finally:os.close(m)
-            finally:os.close(d)
-        finally:os.close(fd)
-    except OSError:return []
+        with mc_mods.mods_directory(WORK/slot) as fd:
+            return [m.name for m in mc_mods.scan(fd)]
+    except (OSError,ValueError):return []
+
 
 def check_ready(slot,port):
     deadline=time.monotonic()+catalog.bounded_setting(cfg(),'startup_timeout_seconds',180,60,900); stable=None
@@ -352,6 +340,53 @@ def find_instance(ident):
     return pair
 
 
+class ModsResponse(StreamingResponse):
+    def __init__(self, iterator, release, **kwargs):
+        super().__init__(iterator, **kwargs)
+        self.iterator=iterator
+        self.release=release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:self.iterator.close()
+            finally:self.release()
+
+
+@router.get('/{ident}/mods.zip')
+def download_mods(ident:str):
+    with lock:
+        slot,r=find_instance(ident)
+        if not r.get('ready') or operation_busy(slot):
+            raise HTTPException(409,'Minecraft must be deployed and idle')
+        if slot in mod_downloads or len(mod_downloads)>=2:
+            raise HTTPException(429,'Another mods download is in progress')
+        directory=mc_mods.mods_directory(WORK/slot)
+        try:fd=directory.__enter__()
+        except FileNotFoundError:raise HTTPException(404,'No installed mods') from None
+        except (OSError,ValueError):raise HTTPException(409,'Mods directory unavailable') from None
+        try:
+            mods=mc_mods.scan(fd)
+            if not mods:raise HTTPException(404,'No installed mods')
+            if sum(m.info.st_size for m in mods)>mc_mods.MAX_BYTES:
+                raise HTTPException(413,'Mods archive exceeds 8 GiB')
+        except (OSError,ValueError):
+            directory.__exit__(None,None,None)
+            raise HTTPException(409,'Mods directory unavailable or export limit exceeded') from None
+        except BaseException:
+            directory.__exit__(None,None,None)
+            raise
+        mod_downloads.add(slot)
+    def release():
+        with lock:
+            try:directory.__exit__(None,None,None)
+            finally:mod_downloads.discard(slot)
+    return ModsResponse(mc_mods.stream_zip(fd,mods),release,media_type='application/zip',headers={
+        'Content-Disposition':f'attachment; filename="{slot}-mods.zip"',
+        'Cache-Control':'no-store','X-Accel-Buffering':'no','X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/{ident}/logs')
 def console_logs(ident:str):
     with lock:
@@ -406,6 +441,7 @@ def instance_action(ident:str,action:Literal['start','stop','delete'],confirm:Co
         pair=next(((s,r) for s,r in records() if r['id']==ident),None)
         if not pair:raise HTTPException(404,'Unknown Minecraft instance')
         slot,r=pair
+        if action=='delete' and slot in mod_downloads:raise HTTPException(409,'Wait for mods download to finish')
         if action=='delete' and (not confirm or confirm.name!=r['spec']['name']):raise HTTPException(400,'Confirm server name before deleting')
         if action=='start':enabled()
         queue(slot,action);return {'id':ident}

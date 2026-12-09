@@ -8,7 +8,7 @@ getent group adaptive-api >/dev/null || groupadd --system adaptive-api
 id adaptive-engine >/dev/null 2>&1 || useradd --system --gid adaptive-api --no-create-home --shell /usr/sbin/nologin adaptive-engine
 install -d -m 0755 /opt/adaptive-deploy-engine /opt/adaptive-deploy-engine/artifacts /etc/adaptive-engine /var/lib/adaptive-workloads /var/lib/adaptive-engine /var/lib/adaptive-engine/control
 install -d -o adaptive-engine -g adaptive-api -m 0700 /var/lib/adaptive-engine/jobs
-install -m 0644 main.py model.py planner.py worker.py minecraft.py mc_runtime.py mc_catalog.py mc_instances.py mc_worker.py mc_console.py mc_settings.py /opt/adaptive-deploy-engine/
+install -m 0644 main.py model.py planner.py worker.py minecraft.py mc_runtime.py mc_catalog.py mc_instances.py mc_worker.py mc_console.py mc_settings.py mc_mods.py /opt/adaptive-deploy-engine/
 [[ -f /etc/adaptive-engine/config.json ]] || install -m 0644 config.example.json /etc/adaptive-engine/config.json
 rules=$(mktemp); trap 'rm -f "$rules"' EXIT
 install -o root -g root -m 0755 ops/adaptive-install-java /usr/local/sbin/adaptive-install-java
