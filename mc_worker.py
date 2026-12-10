@@ -89,17 +89,36 @@ def legacy_launcher(stage,game,coordinate):
         raise ValueError('Invalid legacy Forge coordinate')
     base=coordinate.removesuffix('-'+game)
     candidates=tuple(dict.fromkeys('forge-'+c+suffix+'.jar' for c in (coordinate,base) for suffix in ('','-universal')))
+    rejected=[]
     for name in candidates:
         path=stage/name
-        if path.is_symlink() or not path.is_file():continue
+        if path.is_symlink():
+            rejected.append(f'{name}: symbolic link');continue
+        if not path.is_file():continue
         try:
             with zipfile.ZipFile(path) as jar:
                 info=jar.getinfo('META-INF/MANIFEST.MF')
-                if info.file_size>65536:continue
-                if not re.search(rb'(?mi)^Main-Class:[ \t]*[^\r\n]+',jar.read(info)):continue
-        except (OSError,ValueError,KeyError,zipfile.BadZipFile):continue
+                # Signed legacy Forge JARs may have thousands of per-entry
+                # digest attributes. Only the bounded main section matters.
+                with jar.open(info) as manifest:
+                    prefix=manifest.read(65536)
+                normalized=prefix.replace(b'\r\n',b'\n').replace(b'\r',b'\n')
+                main,separator,_=normalized.partition(b'\n\n')
+                if not separator and info.file_size>len(prefix):
+                    rejected.append(f'{name}: main manifest section exceeds 64 KiB');continue
+                # JAR manifests use a leading space for continuation lines.
+                main=main.replace(b'\n ',b'')
+                classes=re.findall(rb'(?mi)^Main-Class:[ \t]*([^\r\n]+)',main)
+                if len(classes)!=1 or not classes[0].strip():
+                    rejected.append(f'{name}: missing or ambiguous Main-Class');continue
+        except (OSError,ValueError,KeyError,RuntimeError,zipfile.BadZipFile,NotImplementedError) as e:
+            rejected.append(f'{name}: invalid manifest ({type(e).__name__})');continue
         return path
-    raise ValueError('Legacy Forge installer did not produce the expected server JAR; choose a newer Forge build')
+    if rejected:
+        print('Legacy Forge launcher rejected: '+'; '.join(rejected),file=sys.stderr)
+    else:
+        print('Legacy Forge launcher not found; expected: '+', '.join(candidates),file=sys.stderr)
+    raise ValueError('Legacy Forge installer did not produce the expected server JAR; inspect build journal')
 
 
 def build(slot,root,cfg):
