@@ -20,7 +20,7 @@ MAX_EXPANDED=256*MIB
 MAX_EXPANDED_TOTAL=2048*MIB
 MAX_METADATA=MIB
 MAX_COMPATIBILITY_WARNINGS=100
-NAME=re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar\Z',re.I|re.ASCII)
+NAME=re.compile(r'[A-Za-z0-9_+][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar\Z',re.I|re.ASCII)
 VERSION=re.compile(r'\d+(?:\.\d+){1,3}\Z')
 
 class UploadError(ValueError):
