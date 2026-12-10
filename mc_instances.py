@@ -244,11 +244,14 @@ def run_job(slot,action):
         if not r.get('ready'):
             if spec.custom_upload:
                 uploads=p/'uploads'
-                step(slot,'Перевірка структури та сумісності JAR','running')
+                warnings=[]
+                update(slot,compatibility_warnings=[])
+                step(slot,'Перевірка структури JAR та метаданих','running')
                 try:
-                    mc_upload.validate_directory(uploads,spec)
+                    mc_upload.validate_directory(uploads,spec,warnings=warnings)
                 except OSError:raise mc_upload.UploadError('Завантажені моди відсутні або недоступні.') from None
-                replace_last_step(slot,'Перевірка структури та сумісності JAR','verified')
+                update(slot,compatibility_warnings=warnings)
+                replace_last_step(slot,'Перевірка структури JAR та метаданих','verified')
                 step(slot,'Антивірусна перевірка ClamAV','running')
                 def progress(done,total,hits):
                     replace_last_step(slot,f'ClamAV: {done}/{total} модів (кеш: {hits})','running')

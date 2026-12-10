@@ -148,12 +148,31 @@ class DeploymentScanTests(unittest.TestCase):
         self.assertEqual(inst.record(slot)['status'],'failed');self.assertIn('MaxScanTime',inst.record(slot)['error']);self.assertEqual(inst.record(slot)['steps'][-1]['status'],'failed');self.assertFalse(inst.record(slot)['ready'])
         self.assertTrue((inst.CONTROL/slot/'uploads'/'a.jar').is_file())
 
+    def test_compatibility_warnings_are_persisted_and_never_bypass_antivirus(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'a.jar').write_bytes(jar(data=json.dumps({'depends':{'minecraft':'1.20.1'}})))
+            inst.create_instance(spec(),root)
+        slot=inst.SLOTS[0]
+        def scan(directory,progress):
+            self.assertIn('1.20.1',inst.record(slot)['compatibility_warnings'][0])
+            raise upload.UploadError('ClamAV: blocked')
+        with patch.object(upload,'scan_directory',side_effect=scan) as av_scan,patch.object(inst.catalog,'prepare') as prepare,patch.object(inst,'ctl') as ctl:
+            inst.run_job(slot,'start')
+            av_scan.assert_called_once();prepare.assert_not_called();ctl.assert_not_called()
+        self.assertEqual(inst.record(slot)['status'],'failed')
+        self.assertEqual(inst.record(slot)['error'],'ClamAV: blocked')
+        self.assertFalse(inst.record(slot)['ready'])
+        self.assertIn('1.20.1',inst.record(slot)['compatibility_warnings'][0])
+
     def test_progress_success_precedes_prepare(self):
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d);(root/'a.jar').write_bytes(jar());inst.create_instance(spec(),root)
+            root=Path(d);(root/'a.jar').write_bytes(jar(data='{"depends":{"minecraft":"1.20.1"}}'));inst.create_instance(spec(),root)
         slot=inst.SLOTS[0]
         def scan(directory,progress):progress(1,1,1);return 1
         def prepare(*a):
+            self.assertIn('1.20.1',inst.record(slot)['compatibility_warnings'][0])
             self.assertEqual(inst.record(slot)['steps'][1],{'name':'Антивірусна перевірка ClamAV (кеш: 1)','status':'verified'})
             raise ValueError('test stop after scanning')
         with patch.object(upload,'scan_directory',side_effect=scan),patch.object(inst.mc,'server_metadata',return_value=({},21)),patch.object(inst,'ensure_java',return_value=('/java',False)),patch.object(inst.catalog,'prepare',side_effect=prepare) as prep:

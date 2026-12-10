@@ -40,10 +40,14 @@ class UploadTests(unittest.TestCase):
     def test_fabric_mismatch_and_wrong_loader(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.jar';p.write_bytes(jar())
-            with self.assertRaisesRegex(u.UploadError,'1.21.1'):u.inspect_jar(p,'fabric','1.20.1','0.16.14')
-            with self.assertRaisesRegex(u.UploadError,'завантажувач'):u.inspect_jar(p,'forge','1.21.1','52.0.1')
+            warnings=[]
+            u.inspect_jar(p,'fabric','1.20.1','0.16.14',warnings=warnings)
+            self.assertIn('1.21.1',warnings[-1])
+            u.inspect_jar(p,'forge','1.21.1','52.0.1',warnings=warnings)
+            self.assertIn('завантажувач',warnings[-1])
             p.write_bytes(jar(data=json.dumps({'environment':'client'})))
-            with self.assertRaisesRegex(u.UploadError,'лише для клієнта'):u.inspect_jar(p,'fabric','1.21.1','0.16.14')
+            u.inspect_jar(p,'fabric','1.21.1','0.16.14',warnings=warnings)
+            self.assertIn('лише для клієнта',warnings[-1])
             p.write_bytes(b'not a zip')
             with self.assertRaises(u.UploadError):u.inspect_jar(p,'fabric','1.21.1','0.16.14')
 
@@ -51,10 +55,49 @@ class UploadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.jar';p.write_bytes(jar('META-INF/neoforge.mods.toml','[[dependencies.example]]\nmodId="minecraft"\ntype="required"\nversionRange="[1.21.1,1.22)"'))
             u.inspect_jar(p,'neoforge','1.21.1','21.1.1')
-            with self.assertRaisesRegex(u.UploadError,'1.21.1'):u.inspect_jar(p,'neoforge','1.20.1','21.1.1')
+            warnings=[]
+            u.inspect_jar(p,'neoforge','1.20.1','21.1.1',warnings=warnings)
+            self.assertIn('1.21.1',warnings[-1])
         self.assertFalse(u.maven_mismatch('[1.21,)', '1.21.1'))
         self.assertTrue(u.maven_mismatch('(1.21,1.22]', '1.21'))
         self.assertTrue(u.maven_mismatch('[1.21.1]', '1.21.2'))
+
+    def test_exclusive_upper_bound_is_warning_not_rejection(self):
+        # Reproduces the supplied Explorer's Compass 3.4.0 NeoForge metadata.
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'ExplorersCompass-1.21.1-3.4.0-neoforge.jar'
+            p.write_bytes(jar('META-INF/neoforge.mods.toml',
+                '[[mods]]\nmodId="explorerscompass"\nversion="1.21.1-3.4.0-neoforge"\n'
+                '[[dependencies.explorerscompass]]\nmodId="minecraft"\ntype="required"\n'
+                'versionRange="[1.21,1.21.1)"\nside="BOTH"'))
+            before=p.read_bytes();warnings=[]
+            self.assertEqual(u.validate_directory(Path(d),spec(loader='neoforge',loader_version='21.1.1'),warnings=warnings),[p])
+            self.assertEqual(warnings,[p.name+': потрібна інша версія minecraft: [1.21,1.21.1), вибрано 1.21.1.'])
+            self.assertTrue(u.maven_mismatch('[1.21,1.21.1)','1.21.1'))
+            self.assertEqual(before,p.read_bytes())
+
+    def test_unknown_metadata_still_checks_crc_and_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'unknown.jar'
+            with zipfile.ZipFile(p,'w') as z:z.writestr('example.class',b'UNIQUE_CONTENT_123')
+            warnings=[]
+            u.inspect_jar(p,'fabric','1.21.1','0.16.14',warnings=warnings)
+            self.assertIn('немає метаданих',warnings[-1])
+            p.write_bytes(p.read_bytes().replace(b'UNIQUE_CONTENT_123',b'UNIQUE_CONTENT_456'))
+            with self.assertRaises(u.UploadError):u.inspect_jar(p,'fabric','1.21.1','0.16.14',warnings=[])
+            with zipfile.ZipFile(p,'w') as z:z.writestr('../outside',b'bad')
+            with self.assertRaises(u.UploadError):u.inspect_jar(p,'fabric','1.21.1','0.16.14',warnings=[])
+            p.write_bytes(jar(data='invalid JSON'))
+            with self.assertRaises(u.UploadError):u.inspect_jar(p,'fabric','1.21.1','0.16.14',warnings=[])
+
+    def test_warnings_are_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'a.jar';p.write_bytes(jar())
+            warnings=[]
+            with patch.object(u,'MAX_COMPATIBILITY_WARNINGS',2):
+                for _ in range(10):u.inspect_jar(p,'forge','1.21.1','52.0.1',warnings=warnings)
+            self.assertEqual(len(warnings),3)
+            self.assertIn('ліміт відображення',warnings[-1])
 
     def test_bad_path_duplicate_and_expansion(self):
         for n in ('../bad.jar','a.exe','/a.jar','x\\y.jar'):

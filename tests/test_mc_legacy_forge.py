@@ -81,8 +81,11 @@ class LegacyForgeTests(unittest.TestCase):
                     for n,v in data.items():z.writestr(n,v)
             write({'mcmod.info':json.dumps([{'modid':'example','mcversion':'1.7.10'}])})
             upload.inspect_jar(p,'forge','1.7.10','10.13.4.1614')
-            with self.assertRaisesRegex(upload.UploadError,'1.7.10'):upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860')
-            with self.assertRaises(upload.UploadError):upload.inspect_jar(p,'fabric','1.7.10','0.16.0')
+            warnings=[]
+            upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860',warnings=warnings)
+            self.assertIn('1.7.10',warnings[-1])
+            upload.inspect_jar(p,'fabric','1.7.10','0.16.0',warnings=warnings)
+            self.assertIn('завантажувач',warnings[-1])
             write({'mcmod.info':json.dumps({'modList':[{'modid':'example','acceptedMinecraftVersions':'[1.12,1.13)'}]})})
             upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860')
             write({'META-INF/MANIFEST.MF':'Manifest-Version: 1.0\nFMLCorePlugin: test.Core\n'})
@@ -90,9 +93,11 @@ class LegacyForgeTests(unittest.TestCase):
             write({'Example.class':b'\xca\xfe\xba\xbeLnet/minecraftforge/fml/common/Mod;'})
             upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860')
             write({'Example.class':b'plain text'})
-            with self.assertRaises(upload.UploadError):upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860')
+            upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860',warnings=warnings)
+            self.assertIn('не знайдено метаданих',warnings[-1])
             write({'mcmod.info':'[]','fabric.mod.json':'{}'})
-            with self.assertRaises(upload.UploadError):upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860')
+            upload.inspect_jar(p,'forge','1.12.2','14.23.5.2860',warnings=warnings)
+            self.assertIn('несумісні сучасні метадані',warnings[-2])
 
     def test_worker_build_and_launch_both_legacy_jar_names(self):
         for game,coord,suffix in [('1.7.10','1.7.10-10.13.4.1614-1.7.10','-universal'),('1.12.2','1.12.2-14.23.5.2860',''),('1.16.5','1.16.5-36.2.42','')]:

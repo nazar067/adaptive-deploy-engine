@@ -19,6 +19,7 @@ MAX_ENTRIES=30000
 MAX_EXPANDED=256*MIB
 MAX_EXPANDED_TOTAL=2048*MIB
 MAX_METADATA=MIB
+MAX_COMPATIBILITY_WARNINGS=100
 NAME=re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar\Z',re.I|re.ASCII)
 VERSION=re.compile(r'\d+(?:\.\d+){1,3}\Z')
 
@@ -53,7 +54,7 @@ def maven_mismatch(rule,version):
     return (lo is not None and (v<lo or (v==lo and m[1]=='('))) or (hi is not None and (v>hi or (v==hi and m[4]==')')))
 
 
-def legacy_forge_metadata(z,seen,game,reject):
+def legacy_forge_metadata(z,seen,game,reject,warn):
     """Inspect FML-era metadata without importing or executing a mod class."""
     if 'mcmod.info' in seen:
         if z.getinfo('mcmod.info').file_size>MAX_METADATA:reject('метадані мода завеликі.')
@@ -61,13 +62,13 @@ def legacy_forge_metadata(z,seen,game,reject):
         mods=data.get('modList',[data] if 'modid' in data else []) if isinstance(data,dict) else data
         if not isinstance(mods,list) or not all(isinstance(m,dict) for m in mods):reject('некоректний mcmod.info.')
         for mod in mods:
-            if mod.get('clientSideOnly') is True:reject('мод призначений лише для клієнта Minecraft.')
+            if mod.get('clientSideOnly') is True:warn('мод призначений лише для клієнта Minecraft.')
             accepted=mod.get('acceptedMinecraftVersions')
-            if accepted and (maven_mismatch(accepted,game) or (isinstance(accepted,str) and VERSION.fullmatch(accepted) and numeric(accepted)!=numeric(game))):reject(f'потрібна інша версія Minecraft: {str(accepted)[:100]}, вибрано {game}.')
+            if accepted and (maven_mismatch(accepted,game) or (isinstance(accepted,str) and VERSION.fullmatch(accepted) and numeric(accepted)!=numeric(game))):warn(f'потрібна інша версія Minecraft: {str(accepted)[:100]}, вибрано {game}.')
             declared=mod.get('mcversion')
             if not accepted and isinstance(declared,str) and VERSION.fullmatch(declared):
                 if numeric(declared)[:2]!=numeric(game)[:2] or (declared.count('.')>=2 and numeric(declared)!=numeric(game)):
-                    reject(f'у mcmod.info зазначено Minecraft {declared}, вибрано {game}.')
+                    warn(f'у mcmod.info зазначено Minecraft {declared}, вибрано {game}.')
         if mods:return
     # Some old coremods and @Mod classes have no mcmod.info. Recognize their
     # FML markers, leaving real dependency/range validation to Forge itself.
@@ -79,12 +80,24 @@ def legacy_forge_metadata(z,seen,game,reject):
             with z.open(info) as f:
                 data=f.read(min(info.file_size,MAX_METADATA))
             if data.startswith(b'\xca\xfe\xba\xbe') and any(marker in data for marker in (b'Lcpw/mods/fml/common/Mod;',b'Lnet/minecraftforge/fml/common/Mod;')):return
-    reject('не знайдено метаданих старого Forge (mcmod.info, @Mod або FMLCorePlugin).')
+    warn('не знайдено метаданих старого Forge (mcmod.info, @Mod або FMLCorePlugin).')
 
 
-def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL):
+def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL,*,warnings=None):
+    """Strict archive validation; advisory compatibility checks only.
+
+    The selected loader is responsible for final mod compatibility. Never
+    suppress archive/metadata parsing errors or antivirus failures as warnings.
+    """
     name=filename(path.name)
     def reject(message):raise UploadError(f'{name}: {message}')
+    def warn(message):
+        if warnings is None:return
+        if len(warnings)<MAX_COMPATIBILITY_WARNINGS:
+            detail=''.join(c if c.isprintable() else '?' for c in message)[:300]
+            warnings.append(f'{name}: {detail}')
+        elif len(warnings)==MAX_COMPATIBILITY_WARNINGS:
+            warnings.append('Інші попередження приховано (ліміт відображення). Перевірте журнал запуску.')
     try:
         with path.open('rb') as f:
             if f.read(4)!=b'PK\x03\x04':reject('файл не є звичайним JAR/ZIP архівом.')
@@ -102,45 +115,46 @@ def inspect_jar(path,loader,game,loader_version,remaining=MAX_EXPANDED_TOTAL):
                     or stat.S_ISLNK(i.external_attr>>16)):
                     reject('архів містить небезпечні, зашифровані або дубльовані записи.')
                 seen.add(p)
+            # Always check CRC, including JARs without recognized loader metadata.
+            if z.testzip() is not None:reject('пошкоджений JAR (CRC).')
             markers={'fabric':'fabric.mod.json','forge':'META-INF/mods.toml','neoforge':'META-INF/neoforge.mods.toml'}
             marker=markers[loader]
             old_fml=loader=='forge' and re.fullmatch(r'1\.(?:7|8|9|10|11|12)(?:\.\d+)?',game) is not None
             if old_fml:
-                if any(m in seen for m in markers.values()):reject('несумісні сучасні метадані мода для старого Forge.')
-                legacy_forge_metadata(z,seen,game,reject)
-                if z.testzip() is not None:reject('пошкоджений JAR (CRC).')
+                if any(m in seen for m in markers.values()):warn('несумісні сучасні метадані мода для старого Forge.')
+                legacy_forge_metadata(z,seen,game,reject,warn)
                 return expanded
             # Early NeoForge releases used mods.toml as well.
             if loader=='neoforge' and marker not in seen and markers['forge'] in seen:
                 marker=markers['forge']
             if marker not in seen:
                 found=[k for k,v in markers.items() if v in seen]
-                reject('несумісний завантажувач: вибрано '+loader+', у файлі '+('/'.join(found) if found else 'немає метаданих підтримуваного мода')+'.')
+                warn('несумісний завантажувач: вибрано '+loader+', у файлі '+('/'.join(found) if found else 'немає метаданих підтримуваного мода')+'.')
+                return expanded
             if z.getinfo(marker).file_size>MAX_METADATA:reject('метадані мода завеликі.')
             if loader=='fabric':
                 data=json.loads(z.read(marker));deps=data.get('depends',{})
-                if data.get('environment')=='client':reject('мод призначений лише для клієнта Minecraft.')
+                if data.get('environment')=='client':warn('мод призначений лише для клієнта Minecraft.')
                 for key,version in [('minecraft',game),('fabricloader',loader_version)]:
-                    if exact_fabric_mismatch(deps.get(key),version):reject(f'потрібна інша версія {key}: {str(deps[key])[:100]}, вибрано {version}.')
+                    if exact_fabric_mismatch(deps.get(key),version):warn(f'потрібна інша версія {key}: {str(deps[key])[:100]}, вибрано {version}.')
             else:
                 data=tomllib.loads(z.read(marker).decode('utf-8'))
-                if loader=='forge' and markers['neoforge'] in seen and markers['forge'] not in seen:reject('потрібен NeoForge.')
+                if loader=='forge' and markers['neoforge'] in seen and markers['forge'] not in seen:warn('потрібен NeoForge.')
                 deps=[d for group in data.get('dependencies',{}).values() for d in group if isinstance(d,dict)]
+                deps=[d for d in deps if d.get('mandatory') is not False and d.get('type') not in ('optional','incompatible','discouraged') and d.get('side')!='CLIENT']
                 ids={d.get('modId') for d in deps}
-                if loader=='forge' and 'neoforge' in ids and 'forge' not in ids:reject('потрібен NeoForge, а вибрано Forge.')
-                if loader=='neoforge' and 'forge' in ids and 'neoforge' not in ids:reject('потрібен Forge, а вибрано NeoForge.')
+                if loader=='forge' and 'neoforge' in ids and 'forge' not in ids:warn('потрібен NeoForge, а вибрано Forge.')
+                if loader=='neoforge' and 'forge' in ids and 'neoforge' not in ids:warn('потрібен Forge, а вибрано NeoForge.')
                 for d in deps:
-                    if d.get('mandatory') is False or d.get('type') in ('optional','incompatible','discouraged') or d.get('side')=='CLIENT':continue
                     key=d.get('modId'); version=game if key=='minecraft' else loader_version if key==loader else None
-                    if version and maven_mismatch(d.get('versionRange'),version):reject(f'потрібна інша версія {key}: {str(d["versionRange"])[:100]}, вибрано {version}.')
-            if z.testzip() is not None:reject('пошкоджений JAR (CRC).')
+                    if version and maven_mismatch(d.get('versionRange'),version):warn(f'потрібна інша версія {key}: {str(d["versionRange"])[:100]}, вибрано {version}.')
             return expanded
     except UploadError:raise
     except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,zipfile.BadZipFile,NotImplementedError,OverflowError) as e:
         raise UploadError(f'{name}: пошкоджений JAR або некоректні метадані.') from None
 
 
-def validate_directory(directory,spec):
+def validate_directory(directory,spec,*,warnings=None):
     files=sorted(directory.iterdir())
     if not 1<=len(files)<=MAX_FILES:raise UploadError('Завантажені моди відсутні або перевищено ліміт.')
     total=0;expanded=0;names=set()
@@ -151,7 +165,7 @@ def validate_directory(directory,spec):
         if name.casefold() in names:raise UploadError('Повторювана назва мода.')
         names.add(name.casefold());total+=info.st_size
         if not 0<info.st_size<=MAX_FILE or total>MAX_TOTAL:raise UploadError('Перевищено ліміти завантаження модів.')
-        expanded+=inspect_jar(path,spec.loader,spec.version,spec.loader_version,MAX_EXPANDED_TOTAL-expanded)
+        expanded+=inspect_jar(path,spec.loader,spec.version,spec.loader_version,MAX_EXPANDED_TOTAL-expanded,warnings=warnings)
     return files
 
 
